@@ -1,0 +1,9 @@
+{
+ "label": "L",
+ "version": 2,
+ "cohort": "C",
+ "format": 2,
+ "table": "C.results.tsv",
+ "rows": 7,
+ "rows_with_frequencies": 3
+}

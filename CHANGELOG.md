@@ -5,6 +5,41 @@ All notable changes to PyWombat will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-04
+
+### Added
+
+- **Cohort frequencies from the ghfc-ngs `freq` step** (`src/pywombat/freq.py`, accumulator
+  format 2): internal allele frequencies with true denominators, without a cohort VCF.
+  - **`wombat filter --freq DATA/cohorts/<cohort>/freq/<label>`** (its `current` version, or a
+    pinned `.../v<N>`) adds `freq_ac freq_an freq_af freq_n_families`, the founders' `freq_f_*`
+    and the ancestry group maximum (`freq_grpmax freq_grpmax_af freq_f_grpmax freq_f_grpmax_af`),
+    the names of the ghfc-ngs cohort Wombat tables, before the samples are melted, so the
+    expression can filter on them.
+  - **`freq_ex_*`**: the same counts outside the table's own family (its share subtracted; its
+    AN from its own called genotypes). The family is found from the table's samples, or
+    `--freq-family`.
+  - A counted variant with no site gets its AN from the per-base AN arrays (AC 0); a variant
+    the accumulators do not count (chrY, chrM, multi-allelic) gets nulls.
+  - A `freq:` config block adds any other `sites.parquet` column (`columns`) or a stratum's
+    columns (`strata`), or turns off `outside_family`.
+  - `<output>.freq.json` beside the output names the version joined.
+  - An expression naming `freq_*` runs twice on Parquet input (its `freq_*` terms relaxed to
+    true before the join, then in full), so only the survivors are joined; the de novo path
+    does the same per chromosome.
+- **`wombat freq`**: adds the same columns to any Wombat results TSV, matching ghfc-ngs
+  `freq_tables wombat` on every variant with a site (plus the AN of counted variants with none).
+- `parse_impact_filter_expression(..., relax_prefix=...)`.
+- Synthetic test fixture `tests/freq/`, built by ghfc-ngs `freq_tables` (`tests/freq/build_fixture.py`).
+- Dependency: `zstandard`.
+
+### Changed
+
+- An expression naming `freq_*` columns is an error without `--freq`, and when it names a column
+  the table lacks (the early filter used to be skipped with a warning only).
+- `wombat filter` usage errors (such as MNV detection without `--bcf`) now exit as click usage
+  errors (exit code 2) instead of `Error: ... Aborted!`.
+
 ## [1.7.0] - 2026-11-25
 
 ### Added

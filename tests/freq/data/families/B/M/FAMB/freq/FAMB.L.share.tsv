@@ -1,0 +1,4 @@
+#share	FAMB.L.counts.8e40b9734ef9752b.parquet	8e40b9734ef9752b90539cc9c505dfc76a1e7b5c7b92638c39a4bfb350822a91
+sample	mask	mask_sha256	px	ppar	founder	ancestry	platform
+S1	S1.callable_gq20dp10.bed.gz	63e8572d2287570439ce109dbd8935e26beca8b835b0896e75ac0c2677bcc083	1	2	1	AFR	novaseq_6000
+U1	U1.callable_gq20dp10.bed.gz	edb878a74e4f14b85c6b31a283a0d66f0cd24043c02d319c2c532f3b034eb9a3	0	0	1	CSA	mgi_dnbseq

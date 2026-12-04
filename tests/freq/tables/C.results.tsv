@@ -1,0 +1,8 @@
+#CHROM	POS	REF	ALT	sample	score
+chr1	500	G	T	S1	007
+chr1	100	A	G	C1	1.50
+chr1	300	T	C	F1	
+chr1	700	C	A	X1	2
+chrX	2900000	C	T	C1	3
+chrY	2000	A	T	F1	4
+chr2	900	T	A,C	F1	5

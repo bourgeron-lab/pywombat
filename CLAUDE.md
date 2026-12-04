@@ -6,7 +6,7 @@ This document provides context and guidelines for AI assistants working on the p
 
 **PyWombat** is a high-performance CLI tool for processing and filtering bcftools tabulated TSV files with advanced filtering capabilities, pedigree support, and de novo mutation (DNM) detection.
 
-- **Version**: 1.7.0 (current)
+- **Version**: 1.8.0 (current)
 - **Python**: 3.12+
 - **License**: MIT
 - **Repository**: https://github.com/bourgeron-lab/pywombat
@@ -228,6 +228,31 @@ uv run wombat merge-annotations --tsv output.tsv --annotations output.annotated.
 3. Matches placeholders by `chr:pos:ref:alt` + transcript base ID (without version)
 4. Fills VEP columns in matched placeholders
 5. Writes merged output
+
+### Command 5: `wombat freq` and `wombat filter --freq` (cohort frequencies)
+
+**Module**: `freq.py`. Reads one version of the ghfc-ngs `freq` step's accumulators (format 2):
+`DATA/cohorts/<cohort>/freq/<label>/v<N>/` with `sites.parquet`, `an/<chrom>.<set>.u16.zst` +
+`an/index.json`, `counts.parquet`, `manifest.tsv`, `freq.json`; the family shares in
+`DATA/families/<S1>/<S2>/<FID>/freq/`. The format and its writer are in ghfc-ngs
+`documentation/freq_step_plan.md` and `modules/freq/scripts/freq_tables`.
+
+- `resolve_version()`: label dir -> `current`, else highest `v<N>` with `freq.json`.
+- `FreqVersion`: `an_at()` (stdlib `array` + `zstandard`, one 1 Mb frame at a time; no numpy),
+  `lookup()` (sites rows per chromosome, AN fill for counted variants with no site, less
+  `counts.parquet` `an_fix`), `manifest`, `share_path()`.
+- `FreqAnnotator.annotate(df)`: wide (pre-melt) table in, `freq_*` columns appended; `freq_ex_*`
+  from the family's share (AC, carrier) and its genotypes (AN, the `parse_genotype` rule of
+  `freq_tables`: complete GT, GQ >= min_gq, DP >= min_dp from `freq.json`, ploidy from the
+  manifest with the chrX PARs).
+- Column names must stay those of ghfc-ngs `FREQ_WOMBAT` and genetics-viz: sites column `c` ->
+  `freq_c`.
+- Two-pass expression: `parse_impact_filter_expression(expr, df, relax_prefix="freq_")` turns
+  freq terms into `True` (valid because the grammar has no negation), then the full expression
+  after `annotate()`.
+- Fixture: `tests/freq/` is synthetic and committed (`.gitignore` re-includes it); rebuild with
+  `tests/freq/build_fixture.py --freq-tables <ghfc-ngs>/modules/freq/scripts/freq_tables` only
+  when the format changes. Never put real sample or family IDs in it: the repo is public.
 
 ## Filter Types
 
