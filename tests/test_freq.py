@@ -379,12 +379,12 @@ dnm:
     assert Path(f"{out}.freq.json").is_file()
 
 
-def test_freq_command_matches_freq_tables_wombat(tmp_path):
+def test_freq_command_matches_the_sites_join(tmp_path):
     out = tmp_path / "C.results.L.tsv"
     result = CliRunner().invoke(cli, ["freq", str(TABLES / "C.results.tsv"), "--freq", str(C), "-o", str(out)])
     assert result.exit_code == 0, result.output
     ours = out.read_text().splitlines()
-    theirs = (TABLES / "C.results.L.freq_tables.tsv").read_text().splitlines()
+    theirs = (TABLES / "C.results.L.sites_join.tsv").read_text().splitlines()
     assert ours[0] == theirs[0]
     assert len(ours) == len(theirs)
     head = ours[0].split("\t")
@@ -397,12 +397,12 @@ def test_freq_command_matches_freq_tables_wombat(tmp_path):
         elif ra["#CHROM"] in ("chrY",) or "," in ra["ALT"]:
             assert all(ra[c] == "" for c in head[6:])  # not counted: empty in both
         else:
-            # counted, no ALT in the cohort: AN from the arrays where freq_tables leaves nothing
+            # counted, no ALT in the cohort: AN from the arrays where the plain join leaves nothing
             assert ra["freq_ac"] == "0" and ra["freq_an"] != ""
     rows = {tuple(r.split("\t")[:4]): dict(zip(head, r.split("\t"))) for r in ours[1:]}
     assert (rows["chr1", "300", "T", "C"]["freq_an"], rows["chr1", "700", "C", "A"]["freq_an"]) == ("8", "10")
     info = json.loads(out.with_suffix(".json").read_text())
-    ref = json.loads((TABLES / "C.results.L.freq_tables.json").read_text())
+    ref = json.loads((TABLES / "C.results.L.sites_join.json").read_text())
     for k in ("label", "version", "cohort", "format", "rows", "rows_with_frequencies"):
         assert info[k] == ref[k], k
     assert "freq_ex_ac" not in head

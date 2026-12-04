@@ -5,6 +5,15 @@ All notable changes to PyWombat will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Tests: the `wombat freq` reference (`tests/freq/tables/C.results.L.sites_join.*`, formerly
+  `C.results.L.freq_tables.*`, identical content) is written by `tests/freq/build_fixture.py`
+  with a plain Polars join, since ghfc-ngs dropped `freq_tables wombat` when `FREQ_WOMBAT` moved
+  to `wombat freq` (bourgeron-lab/ghfc-ngs#91).
+
 ## [1.8.0] - 2026-12-04
 
 ### Added

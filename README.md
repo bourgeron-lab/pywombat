@@ -526,7 +526,7 @@ With Parquet input the expression runs before the samples are melted. An express
 
 ### Consistency with the ghfc-ngs cohort tables
 
-`wombat freq` writes the same columns, values and formatting as ghfc-ngs `freq_tables wombat` for every variant with a site. For a counted variant with no site it adds AN from the arrays where `freq_tables wombat` leaves the columns empty. ghfc-ngs's published family files never get the frequencies (each new version would make them stale): `--freq` is for analyses that record the version they used.
+ghfc-ngs's `FREQ_WOMBAT` runs `wombat freq` itself (pywombat >= 1.8.0), so its cohort tables with the frequencies and `wombat filter --freq` come from one implementation. On every variant with a site the output is the plain left join with `sites.parquet` (the join `freq_tables wombat` did before), which the tests check against a reference; a counted variant with no site also gets its AN from the arrays. ghfc-ngs's published family files never get the frequencies (each new version would make them stale): `--freq` is for analyses that record the version they used.
 
 ---
 
