@@ -1,11 +1,14 @@
 """Expression-based filter parsing: YAML expressions → Polars expressions."""
 
 import re
+from typing import Optional
 
 import polars as pl
 
 
-def parse_impact_filter_expression(expression: str, df: pl.DataFrame) -> pl.Expr:
+def parse_impact_filter_expression(
+    expression: str, df: pl.DataFrame, relax_prefix: Optional[str] = None
+) -> pl.Expr:
     """Parse a filter expression string into a Polars expression.
 
     Supported operators:
@@ -14,6 +17,11 @@ def parse_impact_filter_expression(expression: str, df: pl.DataFrame) -> pl.Expr
         - Special: contains, is_empty, not_empty, is_snv, is_indel
 
     Column names can contain dots (e.g., cadd_v1.7, faf95.joint).
+
+    With ``relax_prefix``, every condition on a column whose name starts with it is
+    taken as true, and the column need not exist yet. The grammar has no negation, so
+    the relaxed expression keeps every row the full one keeps: a prefilter to run
+    before those columns are added.
     """
     expr_str = expression.strip()
 
@@ -37,6 +45,11 @@ def parse_impact_filter_expression(expression: str, df: pl.DataFrame) -> pl.Expr
     def parse_condition(condition: str) -> pl.Expr:
         """Parse a single condition into a Polars expression."""
         condition = condition.strip()
+
+        if relax_prefix:
+            column_match = re.match(r"^([\w.]+)", condition)
+            if column_match and column_match.group(1).startswith(relax_prefix):
+                return pl.lit(True)
 
         if condition.lower() == "is_snv":
             if "REF" not in df.columns or "ALT" not in df.columns:

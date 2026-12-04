@@ -173,6 +173,27 @@ FAM1	Mother1	0	0	2	1
 
 ---
 
+### 7. `rare_high_impact_cohort_freq.yml`
+
+**Purpose**: `rare_high_impact.yml` plus the cohort's own allele frequencies from the ghfc-ngs `freq` step.
+
+**Key Features**:
+
+- Founders' AF in the cohort (`freq_f_af <= 0.001`)
+- At most one carrier family besides the variant's own (`freq_ex_n_families <= 1`)
+- No ancestry group above 0.5% (`freq_grpmax_af <= 0.005`)
+- Adds the homozygote counts (`freq: columns: [n_hom, f_n_hom]`)
+
+**Usage**:
+
+```bash
+wombat filter FAM.rare.annotated.parquet -p FAM.pedigree.tsv \
+  -F examples/rare_high_impact_cohort_freq.yml \
+  --freq DATA/cohorts/<cohort>/freq/<freq_label> -o output
+```
+
+`--freq` is required: the expression names `freq_*` columns. See the main README, "Cohort Frequencies".
+
 ## Quality Filter Options
 
 All example configurations support the following quality filter options:

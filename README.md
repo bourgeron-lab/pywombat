@@ -18,6 +18,7 @@ A high-performance CLI tool for processing and filtering bcftools tabulated TSV 
 - 💾 **Parquet Support**: Pre-process large files for repeated, memory-efficient analysis
 - 🔎 **VEP Annotation**: Query Ensembl VEP REST API for individual variants or MNV candidates
 - 🧩 **MNV Annotation**: Automatic re-annotation of MNV candidates via VEP with transcript matching
+- 👪 **Cohort Frequencies**: Internal allele frequencies with true denominators from the ghfc-ngs `freq` step, including counts outside the variant's own family
 
 ---
 
@@ -205,6 +206,20 @@ wombat merge-annotations --tsv output.tsv --annotations output.annotated.tsv -o 
 ```
 
 See [External VEP Annotation Workflow](#external-vep-annotation-workflow) for the full three-step workflow.
+
+### `wombat freq` - Add Cohort Frequencies to a Results Table
+
+Adds the `freq_*` columns of one version of a cohort's frequency accumulators (ghfc-ngs `freq` step) to any Wombat results TSV, keeping the table's own columns as they were read:
+
+```bash
+# Writes cohort.results.research.tsv and cohort.results.research.json beside the table
+wombat freq cohort.results.tsv --freq DATA/cohorts/my_cohort/freq/research
+
+# A pinned version, with one stratum's columns
+wombat freq results.tsv --freq DATA/cohorts/my_cohort/freq/research/v12 --stratum anc_afr -o out.tsv
+```
+
+See [Cohort Frequencies](#cohort-frequencies-ghfc-ngs-freq-step).
 
 ### With Pedigree (Trio/Family Analysis)
 
@@ -434,6 +449,84 @@ expression: "VEP_CLIN_SIG not_empty & genomes_filters is_empty"
 # Column names with dots are supported
 expression: "cadd_v1.7 >= 28.3 & REVEL not_empty"
 ```
+
+---
+
+## Cohort Frequencies (ghfc-ngs `freq` step)
+
+The ghfc-ngs `freq` step counts, for every rare variant of a cohort, the alleles that carry it (AC) and the alleles called with confidence at its position (AN, from each sample's gVCF), without a cohort VCF. `--freq` joins those counts to a family table, so filters can use an internal allele frequency with a true denominator.
+
+```bash
+wombat filter FAM.rare.annotated.parquet -p FAM.pedigree.tsv -F rare_high_impact_cohort_freq.yml \
+    --freq DATA/cohorts/my_cohort/freq/research -o out
+```
+
+### Which accumulators
+
+`--freq` takes either a label directory, `DATA/cohorts/<cohort>/freq/<freq_label>`, whose `current` file names the version to read (without it, the highest `v<N>` holding a `freq.json`), or one version, `.../<freq_label>/v<N>`. ghfc-ngs keeps only the current and the previous version, so `wombat filter` writes `<output>.freq.json` beside the output: the cohort, label and version joined, and how many variants were found. pywombat reads accumulator format 2 (ghfc-ngs 2026-12) and refuses other formats.
+
+The path is a command-line option, not part of the YAML config, because the same configs serve every cohort and machine.
+
+### Columns
+
+The default columns are the ones ghfc-ngs adds to its cohort Wombat tables (`FREQ_WOMBAT`), with the same names:
+
+| Column | Description |
+|--------|-------------|
+| `freq_ac`, `freq_an`, `freq_af` | ALT alleles, alleles called (GQ ≥ 20, DP ≥ 10, or inside the callable mask of a sample without a record), and their ratio, over all counted members |
+| `freq_n_families` | Families with an ALT allele |
+| `freq_f_ac`, `freq_f_an`, `freq_f_af`, `freq_f_n_families` | The same over founders only. Family cohorts hold many relatives: the founders' AF and the number of carrier families are the ones to filter on |
+| `freq_grpmax`, `freq_grpmax_af` | The ancestry group (eur, afr, amr, maghreb) with the highest AF, and that AF, as gnomAD's grpmax |
+| `freq_f_grpmax`, `freq_f_grpmax_af` | The same over founders |
+| `freq_ex_ac`, `freq_ex_an`, `freq_ex_af`, `freq_ex_n_families` | **Outside the table's own family** (see below) |
+| `freq_ex_f_ac`, `freq_ex_f_an`, `freq_ex_f_af`, `freq_ex_f_n_families` | The same over founders |
+
+More columns on request, in a `freq:` block of the config. Every `sites.parquet` column `c` is `freq_c`:
+
+```yaml
+freq:
+  columns: [n_hom, f_n_hom, n_hemi]   # homozygotes, hemizygotes, ...
+  strata: [anc_afr, plat_novaseq_x]   # every column of a stratum: freq_anc_afr_ac ... freq_anc_afr_f_n_families
+  outside_family: true                # the freq_ex_* columns (default)
+```
+
+Strata: ancestry `anc_eur anc_afr anc_amr anc_maghreb anc_other` and platform `plat_hiseq_x plat_novaseq_6000 plat_novaseq_x plat_other`. A member without a label counts in the total only.
+
+**Null and zero.** A variant on chr1-22 or chrX that no counted member carries is still counted: AC 0, AN from the AN arrays, AF 0 (null where AN is 0), no group maximum. A family that is not yet in the accumulators gets a true denominator for its private variants this way. A variant the accumulators do not count (chrY, chrM, other contigs, a multi-allelic ALT) has every `freq_*` column null. An indel's AN is read at its anchor base; matching is exact on `#CHROM POS REF ALT`.
+
+### The variant's own family
+
+The counts include every counted member of the cohort, the table's own family too. The `freq_ex_*` columns subtract that family:
+
+- AC and carrier families: the family's share, as the version's `manifest.tsv` names it, from `DATA/families/<S1>/<S2>/<FID>/freq/`.
+- AN: the family's called alleles at the variant, from the table's own genotypes: each counted member's ploidy (chrX by sex and PAR) where its genotype is complete with GQ ≥ 20 and DP ≥ 10.
+- The family is the one whose members the table holds, or `--freq-family FID`. A family that is not in the version has nothing to subtract: `freq_ex_*` equals `freq_*`.
+
+`freq_ex_*` needs the family table's sample columns, so it is added by `wombat filter --freq` and not by `wombat freq`.
+
+### Filtering on them
+
+`freq_*` columns are ordinary expression columns:
+
+```yaml
+expression: >
+  VEP_CANONICAL = YES & VEP_IMPACT = HIGH &
+  (fafmax_faf95_max_genomes = null | fafmax_faf95_max_genomes <= 0.001) &
+  (freq_f_af = null | freq_f_af <= 0.001) &
+  freq_ex_n_families <= 1 &
+  (freq_grpmax_af = null | freq_grpmax_af <= 0.001)
+```
+
+- `freq_ex_n_families <= 1`: seen in at most one other family.
+- `freq_grpmax_af`: for a dominant model, no ancestry group above the cap. In a small cohort a group's AF rests on few alleles; check `freq_f_an` or the stratum's AN before trusting a cap.
+- `freq_n_hom` (via `columns`) for recessive analyses.
+- Write `(freq_x = null | freq_x <= ...)` to keep variants the accumulators do not count, as with gnomAD columns.
+
+With Parquet input the expression runs before the samples are melted. An expression naming `freq_*` columns runs twice: first with its `freq_*` terms taken as true (the grammar has no negation, so this keeps every variant the full expression keeps), then, once the frequencies are joined to the survivors, in full. The de novo path does the same per chromosome. An expression naming `freq_*` columns without `--freq` is an error.
+
+### Consistency with the ghfc-ngs cohort tables
+
+`wombat freq` writes the same columns, values and formatting as ghfc-ngs `freq_tables wombat` for every variant with a site. For a counted variant with no site it adds AN from the arrays where `freq_tables wombat` leaves the columns empty. ghfc-ngs's published family files never get the frequencies (each new version would make them stale): `--freq` is for analyses that record the version they used.
 
 ---
 
@@ -711,6 +804,11 @@ The following columns are considered stable and can be relied upon by downstream
 | `acmg_criteria` | `--acmg-ruleset` provided | Computed criteria, semicolon-joined (e.g. `PM2_Supporting?;PP3_Moderate`) |
 | `acmg_points_auto` | `--acmg-ruleset` provided | Sum of scored criteria (partial by construction) |
 | `acmg_missing` | `--acmg-ruleset` provided | Input columns absent from this table (e.g. `REVEL`) |
+| `freq_ac`, `freq_an`, `freq_af`, `freq_n_families` | `--freq` provided | Cohort counts (ghfc-ngs `freq` step), all counted members, the variant's family included |
+| `freq_f_ac`, `freq_f_an`, `freq_f_af`, `freq_f_n_families` | `--freq` provided | The same over founders |
+| `freq_grpmax`, `freq_grpmax_af`, `freq_f_grpmax`, `freq_f_grpmax_af` | `--freq` provided | Ancestry group of the highest AF, and that AF |
+| `freq_ex_*` (`ac an af n_families`, and `f_`) | `wombat filter --freq` | The same counts outside the table's own family |
+| `freq_<column>` | `freq.columns` / `freq.strata` in the config | Any other `sites.parquet` column |
 
 All VEP annotation columns (prefixed `VEP_`) and INFO fields extracted from the input are passed through but are not part of this contract — their presence depends on the input file.
 

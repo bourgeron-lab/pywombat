@@ -12,6 +12,13 @@ from pywombat.acmg import annotate_acmg, load_ruleset
 from pywombat.denovo import process_dnm_by_chromosome
 from pywombat.expression import parse_impact_filter_expression
 from pywombat.filters import apply_filters_lazy, load_filter_config
+from pywombat.freq import (
+    FreqAnnotator,
+    FreqVersion,
+    expression_uses_freq,
+    freq_options,
+    write_summary,
+)
 from pywombat.formatting import (
     format_bcftools_tsv,
     format_bcftools_tsv_lazy,
@@ -226,6 +233,22 @@ def prepare_cmd(
     default=None,
     help="ACMG evidence ruleset: built-in name (e.g. acmg-svi-2024.1) or path to YAML.",
 )
+@click.option(
+    "--freq",
+    "freq_path",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+    help=(
+        "Cohort frequencies of the ghfc-ngs freq step: DATA/cohorts/<cohort>/freq/<label> "
+        "(its current version) or one version, .../<label>/v<N>. Adds the freq_* columns."
+    ),
+)
+@click.option(
+    "--freq-family",
+    type=str,
+    default=None,
+    help="The table's family in the accumulators, for freq_ex_* (default: found from its samples).",
+)
 def filter_cmd(
     input_file: Path,
     output: Optional[str],
@@ -237,6 +260,8 @@ def filter_cmd(
     bcf: Optional[Path],
     fasta: Optional[Path],
     acmg_ruleset: Optional[str],
+    freq_path: Optional[Path],
+    freq_family: Optional[str],
 ):
     """
     Process and filter variant data from TSV or Parquet files.
@@ -288,6 +313,31 @@ def filter_cmd(
                 click.echo(f"Reading filter config: {filter_config}", err=True)
             filter_config_data = load_filter_config(filter_config)
 
+        expression_text = (filter_config_data or {}).get("expression")
+        uses_freq = expression_uses_freq(expression_text)
+        freq_annotator = None
+        if freq_family and not freq_path:
+            raise click.UsageError("--freq-family needs --freq")
+        if freq_path:
+            options = freq_options(filter_config_data)
+            freq_annotator = FreqAnnotator(
+                FreqVersion(freq_path), family=freq_family, **options
+            )
+            if verbose:
+                d = freq_annotator.version.describe()
+                click.echo(
+                    f"Cohort frequencies: {d['cohort']} {d['label']} v{d['version']} "
+                    f"({d['version_dir']})",
+                    err=True,
+                )
+        elif uses_freq:
+            raise click.UsageError(
+                "The filter expression names freq_* columns: give the cohort frequencies "
+                "with --freq DATA/cohorts/<cohort>/freq/<label>"
+            )
+        elif filter_config_data and filter_config_data.get("freq"):
+            raise click.UsageError("The config has a 'freq' block: give --freq")
+
         if debug:
             debug_variant(input_file, pedigree_df, filter_config_data, debug, verbose)
             return
@@ -321,7 +371,8 @@ def filter_cmd(
                     raise click.Abort()
 
                 formatted_df = process_dnm_by_chromosome(
-                    input_file, pedigree_df, filter_config_data, output_format, verbose
+                    input_file, pedigree_df, filter_config_data, output_format, verbose,
+                    freq_annotator=freq_annotator,
                 )
 
                 if acmg_ruleset:
@@ -331,9 +382,12 @@ def filter_cmd(
                     formatted_df = annotate_acmg(formatted_df, ruleset, dnm_config=filter_config_data.get("dnm"))
 
                 write_output(formatted_df, output, output_format, verbose)
+                _write_freq_summary(freq_annotator, output, output_format, verbose)
                 return
 
-            # Parquet + expression: apply BEFORE melting for 95%+ memory reduction
+            # Parquet + expression: apply BEFORE melting for 95%+ memory reduction.
+            # An expression naming freq_* columns runs twice: relaxed (its freq_* terms
+            # taken as true) before the frequencies are joined, then in full after.
             if filter_config_data and "expression" in filter_config_data:
                 expression = filter_config_data["expression"]
                 if expression and verbose:
@@ -344,22 +398,37 @@ def filter_cmd(
 
                 schema_df = lazy_df.head(1).collect()
                 try:
-                    filter_expr = parse_impact_filter_expression(expression, schema_df)
+                    filter_expr = parse_impact_filter_expression(
+                        expression, schema_df,
+                        relax_prefix="freq_" if uses_freq else None,
+                    )
                     lazy_df = lazy_df.filter(filter_expr)
 
                     if verbose:
                         filtered_count = lazy_df.select(pl.len()).collect().item()
                         click.echo(
-                            f"Variants after expression filter: {filtered_count}",
+                            f"Variants after expression filter"
+                            f"{' (freq_* terms relaxed)' if uses_freq else ''}: {filtered_count}",
                             err=True,
                         )
                 except ValueError as e:
+                    if uses_freq:
+                        raise
                     if verbose:
                         click.echo(
                             f"Warning: Could not apply early filter: {e}", err=True
                         )
 
             df = lazy_df.collect()
+            if freq_annotator is not None:
+                df = freq_annotator.annotate(df)
+                if uses_freq:
+                    df = df.filter(parse_impact_filter_expression(expression, df))
+                    if verbose:
+                        click.echo(
+                            f"Variants after expression filter with frequencies: {df.shape[0]}",
+                            err=True,
+                        )
             formatted_df = format_bcftools_tsv_minimal(df, pedigree_df)
             lazy_df = formatted_df.lazy()
 
@@ -377,6 +446,8 @@ def filter_cmd(
             lazy_df = pl.scan_csv(
                 input_file, separator="\t", schema_overrides=schema_overrides
             )
+            if freq_annotator is not None:
+                lazy_df = freq_annotator.annotate(lazy_df.collect()).lazy()
 
             lazy_df = format_bcftools_tsv_lazy(lazy_df, pedigree_df)
 
@@ -492,10 +563,23 @@ def filter_cmd(
             lazy_df = df.lazy()
 
         write_output(lazy_df, output, output_format, verbose)
+        _write_freq_summary(freq_annotator, output, output_format, verbose)
 
+    except click.UsageError:
+        raise
     except Exception as e:
         click.echo(f"Error: {e}", err=True)
         raise click.Abort()
+
+
+def _write_freq_summary(freq_annotator, output: str, output_format: str, verbose: bool) -> None:
+    """Beside the output, <output>.freq.json: the version joined (old versions are pruned)."""
+    if freq_annotator is None:
+        return
+    path = Path(f"{output}.freq.json")
+    write_summary(freq_annotator, path, output=f"{output}.{output_format}")
+    if verbose:
+        click.echo(f"Cohort frequency version written to {path}", err=True)
 
 
 def debug_variant(
@@ -577,6 +661,107 @@ def debug_variant(
 
     click.echo(f"\nFound {matching_rows.shape[0]} row(s) matching {chrom}:{pos}:\n")
     click.echo(display_df.write_csv(separator="\t"))
+
+
+@cli.command("freq")
+@click.argument("table", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option(
+    "--freq",
+    "freq_path",
+    required=True,
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    help="DATA/cohorts/<cohort>/freq/<label> (its current version) or .../<label>/v<N>.",
+)
+@click.option(
+    "-o",
+    "--output",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Output TSV (default: <table>.<label>.tsv, as ghfc-ngs FREQ_WOMBAT names it).",
+)
+@click.option(
+    "--out-json",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="The version joined and the row counts (default: the output with .json).",
+)
+@click.option(
+    "--column",
+    "columns",
+    multiple=True,
+    help="Another sites.parquet column to add as freq_<column> (repeatable).",
+)
+@click.option(
+    "--stratum",
+    "strata",
+    multiple=True,
+    help="Add every column of this stratum, e.g. anc_afr (repeatable).",
+)
+@click.option("-v", "--verbose", is_flag=True, help="Enable verbose output.")
+def freq_cmd(
+    table: Path,
+    freq_path: Path,
+    output: Optional[Path],
+    out_json: Optional[Path],
+    columns: tuple,
+    strata: tuple,
+    verbose: bool,
+):
+    """
+    Add cohort frequencies to a Wombat results table (TSV).
+
+    \b
+    The table is left-joined on #CHROM POS REF ALT with one version of a cohort's
+    accumulators (ghfc-ngs freq step) and gets freq_ac freq_an freq_af
+    freq_n_families, the same for founders (freq_f_*) and the ancestry group
+    maximum (freq_grpmax freq_grpmax_af freq_f_grpmax freq_f_grpmax_af) at the end
+    of every row; its own columns are written back as they were read. A variant
+    with no ALT in the cohort gets its AN from the AN arrays and AC 0; a variant
+    the accumulators do not count (chrY, chrM, other contigs, multi-allelic ALT)
+    gets nothing. The counts include the row's own family: freq_ex_* needs the
+    family table, see 'wombat filter --freq'.
+
+    \b
+    Examples:
+        wombat freq cohort.rare.vep.annotated.cfg.results.tsv --freq DATA/cohorts/C/freq/research
+        wombat freq results.tsv --freq DATA/cohorts/C/freq/research/v12 --stratum anc_afr
+    """
+    try:
+        version = FreqVersion(freq_path)
+        annotator = FreqAnnotator(version, columns=columns, strata=strata, outside_family=False)
+        if output is None:
+            base = table.name[: -len(".tsv")] if table.name.endswith(".tsv") else table.name
+            output = table.with_name(f"{base}.{version.label}.tsv")
+        if out_json is None:
+            out_json = output.with_suffix(".json") if output.suffix == ".tsv" else Path(f"{output}.json")
+        if verbose:
+            click.echo(
+                f"Cohort frequencies: {version.cohort} {version.label} v{version.version} "
+                f"({version.dir})",
+                err=True,
+            )
+        # Every column as text, so that the table's own columns are written back as read
+        df = pl.read_csv(table, separator="\t", infer_schema=False, quote_char=None)
+        out = annotator.annotate(df)
+        out.write_csv(
+            output, separator="\t", quote_style="never", null_value="", float_precision=6
+        )
+        matched = out.filter(pl.col("freq_ac") > 0).height
+        write_summary(
+            annotator, out_json, table=table.name, output=output.name,
+            rows_with_frequencies=matched,
+        )
+        if verbose:
+            st = annotator.stats
+            click.echo(
+                f"{out.height} rows, {matched} with an ALT in the cohort; variants: "
+                f"{st['keys_with_site']} in sites, {st['keys_from_an']} AN only, "
+                f"{st['keys_not_counted']} not counted. Written to {output}",
+                err=True,
+            )
+    except Exception as e:
+        click.echo(f"Error: {e}", err=True)
+        raise click.Abort()
 
 
 @cli.command("acmg")

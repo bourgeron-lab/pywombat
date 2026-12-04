@@ -10,6 +10,9 @@ wheels/
 .venv
 output.tsv
 tests/*
+# Synthetic, committed: the cohort-frequency fixture (tests/freq/build_fixture.py)
+!tests/freq/
+!tests/test_freq.py
 test.short.tabulated.filter_simple.tsv
 test.short.tabulated.filter_simple.tsv.gz
 test.short.tabulated.filter.tsv

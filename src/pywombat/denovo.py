@@ -9,6 +9,7 @@ import polars as pl
 
 from pywombat.expression import parse_impact_filter_expression
 from pywombat.formatting import format_bcftools_tsv_minimal
+from pywombat.freq import expression_uses_freq
 
 
 def _chrom_short(chrom: str) -> str:
@@ -413,7 +414,8 @@ def process_dnm_by_chromosome(
     pedigree_df: pl.DataFrame,
     filter_config: dict,
     output_format: str,
-    verbose: bool
+    verbose: bool,
+    freq_annotator=None,
 ) -> pl.DataFrame:
     """Process DNM filtering chromosome by chromosome to reduce memory usage.
 
@@ -433,6 +435,9 @@ def process_dnm_by_chromosome(
         filter_config: Filter configuration dict
         output_format: Output format (tsv, tsv.gz, parquet)
         verbose: Whether to print progress messages
+        freq_annotator: Optional pywombat.freq.FreqAnnotator; its freq_* columns are
+            added to each chromosome's variants before melting, and an expression
+            naming them is applied in two passes (relaxed, then in full)
 
     Returns:
         Combined DataFrame with DNM-filtered variants from all chromosomes
@@ -459,16 +464,21 @@ def process_dnm_by_chromosome(
 
     expression = filter_config.get("expression")
     expr_filter = None
+    uses_freq = freq_annotator is not None and expression_uses_freq(expression)
     if expression:
         schema_df = pl.scan_parquet(input_file).head(1).collect()
         try:
-            expr_filter = parse_impact_filter_expression(expression, schema_df)
+            expr_filter = parse_impact_filter_expression(
+                expression, schema_df, relax_prefix="freq_" if uses_freq else None
+            )
             if verbose:
                 click.echo(
                     f"DNM: applying expression filter before melting: {expression}",
                     err=True,
                 )
         except Exception as e:
+            if uses_freq:
+                raise
             if verbose:
                 click.echo(f"Warning: Could not apply early filter: {e}", err=True)
 
@@ -495,6 +505,13 @@ def process_dnm_by_chromosome(
             if verbose:
                 click.echo(f"  Chromosome {chrom}: No variants after prefilter, skipping", err=True)
             continue
+
+        if freq_annotator is not None:
+            df = freq_annotator.annotate(df)
+            if uses_freq:
+                df = df.filter(parse_impact_filter_expression(expression, df))
+                if df.shape[0] == 0:
+                    continue
 
         formatted_df = format_bcftools_tsv_minimal(df, pedigree_df)
 

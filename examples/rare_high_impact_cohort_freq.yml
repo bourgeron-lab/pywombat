@@ -1,0 +1,70 @@
+# ============================================================================
+# PyWombat Configuration: Rare High-Impact Variants, with Cohort Frequencies
+# ============================================================================
+#
+# rare_high_impact.yml plus the cohort's own allele frequencies from the
+# ghfc-ngs freq step (true denominators, no cohort VCF). Needs --freq.
+#
+# Usage:
+#   wombat filter FAM.rare.annotated.parquet -p FAM.pedigree.tsv \
+#     -F examples/rare_high_impact_cohort_freq.yml \
+#     --freq DATA/cohorts/<cohort>/freq/<freq_label> -o output
+#
+# Besides output.tsv, writes output.freq.json: the version of the
+# accumulators that was joined (ghfc-ngs keeps only two).
+#
+# The thresholds below are starting points: set them for the cohort's size.
+# ============================================================================
+
+quality:
+  sample_dp_min: 10
+  sample_gq_min: 19
+  sample_vaf_het_min: 0.25
+  sample_vaf_het_max: 0.75
+  sample_vaf_homalt_min: 0.85
+  sample_vaf_hom_ref_max: 0.15
+  apply_to_parents: false
+  filter_no_alt_allele: true
+
+# ----------------------------------------------------------------------------
+# Cohort frequency columns (optional block)
+# ----------------------------------------------------------------------------
+# Always added with --freq: freq_ac freq_an freq_af freq_n_families, the same
+# for founders (freq_f_*), the ancestry group maximum (freq_grpmax,
+# freq_grpmax_af, freq_f_grpmax, freq_f_grpmax_af) and the counts outside the
+# table's own family (freq_ex_*, freq_ex_f_*).
+freq:
+  columns: [n_hom, f_n_hom]   # any sites.parquet column, as freq_<column>
+  # strata: [anc_afr]         # every column of a stratum
+  # outside_family: true      # the freq_ex_* columns (default)
+
+# ----------------------------------------------------------------------------
+# Expression Filter
+# ----------------------------------------------------------------------------
+#   1-3. as rare_high_impact.yml: canonical HIGH impact with clean LoF, rare
+#        in gnomAD, passing gnomAD filters or pathogenic in ClinVar
+#   4. rare among the cohort's founders (relatives would count a transmitted
+#      variant several times in freq_af)
+#   5. carried by at most one family besides this one (freq_ex_n_families
+#      excludes the variant's own family, freq_n_families does not)
+#   6. no ancestry group of the cohort above 0.5% (a variant common in one
+#      group is not a candidate for a dominant disorder)
+#
+# "= null |" keeps the variants the accumulators do not count (chrY, chrM,
+# multi-allelic ALT), as for the gnomAD columns.
+expression: >
+  VEP_CANONICAL = YES &
+  VEP_IMPACT = HIGH &
+  VEP_LoF = HC &
+  VEP_LoF_flags = . &
+  (fafmax_faf95_max_genomes = null | fafmax_faf95_max_genomes <= 0.001) &
+  (
+    (
+      ((is_snv & AQ > 15) | (is_indel & AQ > 22)) &
+      genomes_filters is_empty
+    ) |
+    (VEP_CLIN_SIG contains 'pathogenic')
+  ) &
+  (freq_f_af = null | freq_f_af <= 0.001) &
+  (freq_ex_n_families = null | freq_ex_n_families <= 1) &
+  (freq_grpmax_af = null | freq_grpmax_af <= 0.005)
