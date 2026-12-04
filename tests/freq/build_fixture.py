@@ -16,8 +16,10 @@ It needs bcftools, bgzip and tabix on the PATH. It writes, under tests/freq/:
   - families/<S1>/<S2>/<FID>/freq/: the shares of FAMA and FAMB;
 - tables/<FID>.rare.annotated.tsv: each family's records as `bcftools query` writes them for
   `wombat prepare` (FAMC is in no accumulator);
-- tables/C.results.tsv: a cohort Wombat table, and tables/C.results.L.freq_tables.tsv, what
-  `freq_tables wombat` (ghfc-ngs FREQ_WOMBAT) makes of it with v2;
+- tables/C.results.tsv: a cohort Wombat table, and tables/C.results.L.sites_join.tsv (and .json),
+  the table left-joined with v2's sites.parquet: the reference `wombat freq` must match on every
+  row with a site. Written here by a plain Polars join, the one `freq_tables wombat` did until
+  ghfc-ngs FREQ_WOMBAT moved to `wombat freq` (bourgeron-lab/ghfc-ngs#91) and the subcommand went;
 - lookup.tsv: AN read by `freq_tables lookup` in v2, to check pywombat's reader against;
 - build.json: the ghfc-ngs commit of freq_tables.
 """
@@ -231,10 +233,7 @@ def main():
         fh.write("chrX\t2900000\tC\tT\tC1\t3\n")
         fh.write("chrY\t2000\tA\tT\tF1\t4\n")
         fh.write("chr2\t900\tT\tA,C\tF1\t5\n")
-    v2 = c / "v2"
-    run("wombat", "--table", str(tables / "C.results.tsv"), "--sites", str(v2 / "sites.parquet"),
-        "--info", str(v2 / "freq.json"), "--out", str(tables / "C.results.L.freq_tables.tsv"),
-        "--out-json", str(tables / "C.results.L.freq_tables.json"))
+    write_sites_join(tables / "C.results.tsv", c / "v2", tables / "C.results.L.sites_join")
 
     commit = subprocess.run(["git", "-C", str(script.parent), "rev-parse", "--short", "HEAD"],
                             capture_output=True, text=True).stdout.strip()
@@ -243,6 +242,35 @@ def main():
                    "format": json.load(open(c / "v2" / "freq.json"))["format"]}, fh, indent=1)
         fh.write("\n")
     print(f"fixture written to {args.out}")
+
+
+# The sites columns of a cohort Wombat table, as freq_<column>: ghfc-ngs's former WOMBAT_COLUMNS
+SITES_JOIN_COLUMNS = ["ac", "an", "af", "n_families", "f_ac", "f_an", "f_af", "f_n_families",
+                      "grpmax", "grpmax_af", "f_grpmax", "f_grpmax_af"]
+
+
+def write_sites_join(table, version_dir, out):
+    """The table left-joined on #CHROM POS REF ALT with the version's sites.parquet, its own
+    columns as read and SITES_JOIN_COLUMNS as freq_<column> at the end, empty where a row has no
+    site: what `freq_tables wombat` wrote (TSV, float_precision 6) and its JSON."""
+    import polars as pl
+
+    info = json.load(open(version_dir / "freq.json"))
+    df = pl.read_csv(table, separator="\t", infer_schema=False, quote_char=None)
+    keys = ["chrom", "pos", "ref", "alt"]
+    sites = pl.read_parquet(version_dir / "sites.parquet", columns=keys + SITES_JOIN_COLUMNS).rename(
+        {**{k: f"_{k}" for k in keys}, **{c: f"freq_{c}" for c in SITES_JOIN_COLUMNS}})
+    joined = df.with_row_index("_row") \
+        .with_columns(pl.col("POS").cast(pl.Int64, strict=False).alias("_pos")) \
+        .join(sites, left_on=["#CHROM", "_pos", "REF", "ALT"], right_on=["_chrom", "_pos", "_ref", "_alt"],
+              how="left") \
+        .sort("_row")
+    joined.select(df.columns + [f"freq_{c}" for c in SITES_JOIN_COLUMNS]).write_csv(
+        f"{out}.tsv", separator="\t", quote_style="never", null_value="", float_precision=6)
+    with open(f"{out}.json", "w") as fh:
+        json.dump({"label": info.get("label"), "version": info.get("version"), "cohort": info.get("cohort"),
+                   "format": info.get("format"), "table": Path(table).name, "rows": df.height,
+                   "rows_with_frequencies": joined.filter(pl.col("freq_ac").is_not_null()).height}, fh, indent=1)
 
 
 if __name__ == "__main__":
