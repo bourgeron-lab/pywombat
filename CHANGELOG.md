@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-08
+
 ### Fixed
 
 - **PP3 and BP4 never fire together.** A missense variant with REVEL in a PP3 interval and a
