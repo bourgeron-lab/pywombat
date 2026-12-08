@@ -86,7 +86,7 @@ def _missing_columns(df: pl.DataFrame, ruleset: dict) -> list[str]:
         missing.append(freq["column"])
     if freq.get("ac_column") and freq["ac_column"] not in cols:
         missing.append(freq["ac_column"])
-    if freq.get("an_column") and freq["an_column"] not in cols:
+    if freq.get("an_column") and not _an_sources(cols, freq):
         missing.append(freq["an_column"])
 
     pred = ruleset.get("predictor", {})
@@ -115,13 +115,47 @@ def _missing_columns(df: pl.DataFrame, ruleset: dict) -> list[str]:
     return missing
 
 
+_AN_SUM_COLUMNS = ["AN_genomes", "AN_exomes"]
+
+
+def _an_sources(cols, freq_cfg: dict) -> list[str]:
+    """Columns the allele number is read from: the joint AN, else its parts.
+
+    gnomAD's joint AN is the genomes' AN plus the exomes' (a missing part counts
+    as 0), so a table without ``an_column`` can still give it
+    (``an_sum_columns`` in the ruleset; AN_genomes and AN_exomes by default).
+    """
+    an_col = freq_cfg.get("an_column", "AN_joint")
+    if an_col in cols:
+        return [an_col]
+    return [c for c in freq_cfg.get("an_sum_columns", _AN_SUM_COLUMNS) if c in cols]
+
+
+def _to_float(value) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(str(value))
+    except (ValueError, TypeError):
+        return None
+
+
 def _freq_status(df: pl.DataFrame, ruleset: dict) -> pl.Series:
-    """Classify each row as absent, absent_low_coverage, rare, or BA1."""
+    """Classify each row as absent, absent_low_coverage, absent_no_record, rare, or BA1.
+
+    With no filtering allele frequency above zero:
+    - ``rare``: gnomAD counts the allele (AC > 0);
+    - ``absent``: a gnomAD record with no allele counted and enough alleles looked at;
+    - ``absent_low_coverage``: such a record with too few alleles looked at;
+    - ``absent_no_record``: no gnomAD record at all, so no allele number either.
+      The variant was not seen, and how well the site was covered is not known
+      from a sites table.
+    Without any allele number column, a variant gnomAD does not count is ``absent``.
+    """
     freq_cfg = ruleset.get("frequency", {})
     freq_col = freq_cfg.get("column", "fafmax_faf95_max_joint")
     ba1_threshold = freq_cfg.get("ba1", 0.05)
     ac_col = freq_cfg.get("ac_column", "AC_joint")
-    an_col = freq_cfg.get("an_column", "AN_joint")
     an_threshold = freq_cfg.get("absent_needs_an", 20000)
 
     n = df.height
@@ -132,8 +166,9 @@ def _freq_status(df: pl.DataFrame, ruleset: dict) -> pl.Series:
 
     freq_val = df[freq_col].cast(pl.Float64, strict=False)
 
-    has_ac = ac_col in cols
-    has_an = an_col in cols
+    ac_vals = df[ac_col].to_list() if ac_col in cols else None
+    an_sources = _an_sources(cols, freq_cfg)
+    an_lists = [df[c].to_list() for c in an_sources]
 
     result = []
     for i in range(n):
@@ -141,32 +176,29 @@ def _freq_status(df: pl.DataFrame, ruleset: dict) -> pl.Series:
 
         if fv is not None and fv > ba1_threshold:
             result.append("BA1")
-        elif fv is None or fv == 0.0:
-            if has_ac and has_an:
-                ac_raw = df[ac_col][i]
-                an_raw = df[an_col][i]
-                try:
-                    ac_v = float(str(ac_raw)) if ac_raw is not None else None
-                except (ValueError, TypeError):
-                    ac_v = None
-                try:
-                    an_v = float(str(an_raw)) if an_raw is not None else None
-                except (ValueError, TypeError):
-                    an_v = None
-
-                if ac_v is not None and ac_v == 0:
-                    if an_v is not None and an_v >= an_threshold:
-                        result.append("absent")
-                    else:
-                        result.append("absent_low_coverage")
-                elif ac_v is None:
-                    result.append("absent_low_coverage")
-                else:
-                    result.append("rare")
-            else:
-                result.append("absent")
-        else:
+            continue
+        if fv is not None and fv != 0.0:
             result.append("rare")
+            continue
+
+        ac_v = _to_float(ac_vals[i]) if ac_vals is not None else None
+        if ac_v is not None and ac_v > 0:
+            result.append("rare")
+            continue
+        if not an_lists:
+            result.append("absent")
+            continue
+
+        parts = [_to_float(values[i]) for values in an_lists]
+        parts = [v for v in parts if v is not None]
+        if not parts:
+            # No allele number: no gnomAD record (or, with the count at 0, a
+            # record that does not say how many alleles were looked at).
+            result.append("absent_no_record" if ac_v is None else "absent_low_coverage")
+        elif sum(parts) >= an_threshold:
+            result.append("absent")
+        else:
+            result.append("absent_low_coverage")
 
     return pl.Series("acmg_freq", result, dtype=pl.Utf8)
 

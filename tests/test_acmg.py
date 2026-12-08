@@ -84,14 +84,67 @@ class TestFrequency:
         result = _freq_status(df, default_ruleset)
         assert result[0] == "absent_low_coverage"
 
-    def test_null_freq_absent_low_coverage(self, default_ruleset):
+    def test_no_gnomad_record(self, default_ruleset):
+        # No record: not seen, and the coverage of the site is not known.
         df = pl.DataFrame({
             "fafmax_faf95_max_joint": [None],
             "AC_joint": [None],
             "AN_joint": [None],
         }).cast({"fafmax_faf95_max_joint": pl.Float64})
         result = _freq_status(df, default_ruleset)
-        assert result[0] == "absent_low_coverage"
+        assert result[0] == "absent_no_record"
+
+    def test_counted_allele_with_zero_faf_is_rare(self, default_ruleset):
+        # A singleton has a filtering AF of 0 and is still in gnomAD.
+        for an in ({"AN_joint": [150000]}, {"AN_genomes": [150000], "AN_exomes": [None]}, {}):
+            df = pl.DataFrame({"fafmax_faf95_max_joint": [0.0], "AC_joint": [1], **an})
+            assert _freq_status(df, default_ruleset)[0] == "rare"
+
+    def test_an_from_genomes_and_exomes(self, default_ruleset):
+        # Tables without AN_joint: gnomAD's joint AN is the sum of its two parts.
+        df = pl.DataFrame({
+            "fafmax_faf95_max_joint": [0.0, 0.0, 0.0, None, 0.0],
+            "AC_joint": [0, 0, 0, None, 0],
+            "AN_genomes": [15000, 15000, 5000, None, None],
+            "AN_exomes": [10000, None, 5000, None, None],
+        }).cast({"fafmax_faf95_max_joint": pl.Float64})
+        result = _freq_status(df, default_ruleset).to_list()
+        assert result == [
+            "absent",               # 25,000 alleles
+            "absent_low_coverage",  # 15,000: a missing part counts as 0
+            "absent_low_coverage",  # 10,000
+            "absent_no_record",
+            "absent_low_coverage",  # a record that gives no allele number
+        ]
+
+    def test_an_joint_wins_over_its_parts(self, default_ruleset):
+        df = pl.DataFrame({
+            "fafmax_faf95_max_joint": [0.0], "AC_joint": [0],
+            "AN_joint": [30000], "AN_genomes": [100], "AN_exomes": [100],
+        })
+        assert _freq_status(df, default_ruleset)[0] == "absent"
+
+    def test_an_sum_columns_from_the_ruleset(self, default_ruleset):
+        ruleset = dict(default_ruleset)
+        ruleset["frequency"] = dict(default_ruleset["frequency"], an_sum_columns=["AN_x"])
+        df = pl.DataFrame({
+            "fafmax_faf95_max_joint": [0.0], "AC_joint": [0],
+            "AN_x": [30000], "AN_genomes": [100],
+        })
+        assert _freq_status(df, ruleset)[0] == "absent"
+
+    def test_without_any_an_column(self, default_ruleset):
+        df = pl.DataFrame({"fafmax_faf95_max_joint": [0.0, None], "AC_joint": [0, None]}).cast(
+            {"fafmax_faf95_max_joint": pl.Float64}
+        )
+        assert _freq_status(df, default_ruleset).to_list() == ["absent", "absent"]
+
+    def test_an_parts_are_not_reported_missing(self, default_ruleset):
+        base = {"fafmax_faf95_max_joint": [0.0], "AC_joint": [0], "VEP_Consequence": ["missense_variant"]}
+        with_parts = annotate_acmg(pl.DataFrame({**base, "AN_genomes": [30000]}), default_ruleset)
+        assert "AN_joint" not in (with_parts["acmg_missing"][0] or "")
+        without = annotate_acmg(pl.DataFrame(base), default_ruleset)
+        assert "AN_joint" in without["acmg_missing"][0]
 
     def test_rare(self, default_ruleset):
         df = pl.DataFrame({

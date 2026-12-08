@@ -793,7 +793,7 @@ The following columns are considered stable and can be relied upon by downstream
 | `mnv_inframe` | MNV detection enabled | Whether combined indels maintain reading frame |
 | `mnv_variant` | MNV detection enabled | Reconstructed MNV notation for SNVs |
 | `acmg_ruleset` | `--acmg-ruleset` provided | Ruleset name and pywombat version (e.g. `acmg-svi-2024.1/pywombat-1.9.0`) |
-| `acmg_freq` | `--acmg-ruleset` provided | Frequency status: `absent`, `absent_low_coverage`, `rare`, or `BA1` |
+| `acmg_freq` | `--acmg-ruleset` provided | Frequency status: `BA1`; `rare` (gnomAD counts the allele); `absent` (a gnomAD record, no allele counted, enough alleles looked at); `absent_low_coverage` (such a record, too few alleles); `absent_no_record` (no gnomAD record, coverage unknown). The allele number is `AN_joint`, or `AN_genomes` + `AN_exomes` |
 | `acmg_pp3_bp4` | `--acmg-ruleset` provided | Missense predictor evidence with score (e.g. `PP3_Moderate:REVEL=0.81`) |
 | `acmg_splice` | `--acmg-ruleset` provided | Splice evidence (e.g. `PP3_Supporting:SpliceAI=0.34`) |
 | `acmg_bp7` | `--acmg-ruleset` provided | `BP7` when synonymous/deep intronic with low SpliceAI |
