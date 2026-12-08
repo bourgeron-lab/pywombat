@@ -29,6 +29,12 @@ _INFRAME_CONSEQUENCES = {"inframe_insertion", "inframe_deletion", "stop_lost"}
 
 _INTRONIC_CONSEQUENCES = {"intron_variant"}
 
+# A change of the protein other than loss of function: for these, a low SpliceAI
+# score alone is not benign evidence.
+_PROTEIN_ALTERING_CONSEQUENCES = (
+    _MISSENSE_CONSEQUENCES | _INFRAME_CONSEQUENCES | {"protein_altering_variant"}
+)
+
 _NULL_CONSEQUENCES = {
     "frameshift_variant",
     "stop_gained",
@@ -80,7 +86,7 @@ def _missing_columns(df: pl.DataFrame, ruleset: dict) -> list[str]:
         missing.append(freq["column"])
     if freq.get("ac_column") and freq["ac_column"] not in cols:
         missing.append(freq["ac_column"])
-    if freq.get("an_column") and freq["an_column"] not in cols:
+    if freq.get("an_column") and not _an_sources(cols, freq):
         missing.append(freq["an_column"])
 
     pred = ruleset.get("predictor", {})
@@ -109,13 +115,48 @@ def _missing_columns(df: pl.DataFrame, ruleset: dict) -> list[str]:
     return missing
 
 
+_AN_SUM_COLUMNS = ["AN_genomes", "AN_exomes"]
+
+
+def _an_sources(cols, freq_cfg: dict) -> list[str]:
+    """Columns the allele number is read from: the joint AN, else its parts.
+
+    gnomAD's joint AN is the genomes' AN plus the exomes' (a missing part counts
+    as 0), so a table without ``an_column`` can still give it
+    (``an_sum_columns`` in the ruleset; AN_genomes and AN_exomes by default).
+    """
+    an_col = freq_cfg.get("an_column", "AN_joint")
+    if an_col in cols:
+        return [an_col]
+    return [c for c in freq_cfg.get("an_sum_columns", _AN_SUM_COLUMNS) if c in cols]
+
+
+def _to_float(value) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(str(value))
+    except (ValueError, TypeError):
+        return None
+
+
 def _freq_status(df: pl.DataFrame, ruleset: dict) -> pl.Series:
-    """Classify each row as absent, absent_low_coverage, rare, or BA1."""
+    """Classify each row as absent, absent_low_coverage, rare, or BA1.
+
+    With no filtering allele frequency above zero:
+    - ``rare``: gnomAD counts the allele (AC > 0);
+    - ``absent``: no gnomAD record at all, or a record with no allele counted and
+      enough alleles looked at. A variant without a record has no allele number:
+      it was not seen, and a sites table does not say how well the site was
+      covered, so it is taken as absent;
+    - ``absent_low_coverage``: a record with no allele counted and too few
+      alleles looked at.
+    Without any allele number column, a variant gnomAD does not count is ``absent``.
+    """
     freq_cfg = ruleset.get("frequency", {})
     freq_col = freq_cfg.get("column", "fafmax_faf95_max_joint")
     ba1_threshold = freq_cfg.get("ba1", 0.05)
     ac_col = freq_cfg.get("ac_column", "AC_joint")
-    an_col = freq_cfg.get("an_column", "AN_joint")
     an_threshold = freq_cfg.get("absent_needs_an", 20000)
 
     n = df.height
@@ -126,8 +167,9 @@ def _freq_status(df: pl.DataFrame, ruleset: dict) -> pl.Series:
 
     freq_val = df[freq_col].cast(pl.Float64, strict=False)
 
-    has_ac = ac_col in cols
-    has_an = an_col in cols
+    ac_vals = df[ac_col].to_list() if ac_col in cols else None
+    an_sources = _an_sources(cols, freq_cfg)
+    an_lists = [df[c].to_list() for c in an_sources]
 
     result = []
     for i in range(n):
@@ -135,32 +177,29 @@ def _freq_status(df: pl.DataFrame, ruleset: dict) -> pl.Series:
 
         if fv is not None and fv > ba1_threshold:
             result.append("BA1")
-        elif fv is None or fv == 0.0:
-            if has_ac and has_an:
-                ac_raw = df[ac_col][i]
-                an_raw = df[an_col][i]
-                try:
-                    ac_v = float(str(ac_raw)) if ac_raw is not None else None
-                except (ValueError, TypeError):
-                    ac_v = None
-                try:
-                    an_v = float(str(an_raw)) if an_raw is not None else None
-                except (ValueError, TypeError):
-                    an_v = None
-
-                if ac_v is not None and ac_v == 0:
-                    if an_v is not None and an_v >= an_threshold:
-                        result.append("absent")
-                    else:
-                        result.append("absent_low_coverage")
-                elif ac_v is None:
-                    result.append("absent_low_coverage")
-                else:
-                    result.append("rare")
-            else:
-                result.append("absent")
-        else:
+            continue
+        if fv is not None and fv != 0.0:
             result.append("rare")
+            continue
+
+        ac_v = _to_float(ac_vals[i]) if ac_vals is not None else None
+        if ac_v is not None and ac_v > 0:
+            result.append("rare")
+            continue
+        if not an_lists:
+            result.append("absent")
+            continue
+
+        parts = [_to_float(values[i]) for values in an_lists]
+        parts = [v for v in parts if v is not None]
+        if not parts:
+            # No allele number: no gnomAD record (absent), or, with the count at
+            # 0, a record that does not say how many alleles were looked at.
+            result.append("absent" if ac_v is None else "absent_low_coverage")
+        elif sum(parts) >= an_threshold:
+            result.append("absent")
+        else:
+            result.append("absent_low_coverage")
 
     return pl.Series("acmg_freq", result, dtype=pl.Utf8)
 
@@ -224,7 +263,12 @@ def _pp3_bp4_missense(df: pl.DataFrame, ruleset: dict) -> pl.Series:
 
 
 def _splice_evidence(df: pl.DataFrame, ruleset: dict) -> pl.Series:
-    """Splice PP3/BP4 from SpliceAI. Not applied to canonical ±1/2 sites."""
+    """Splice PP3/BP4 from SpliceAI.
+
+    Not applied to loss-of-function consequences (canonical ±1/2 splice sites,
+    frameshift, stop gained, start lost): they are assessed through PVS1, with
+    which PP3 is not combined, and a low SpliceAI score says nothing against them.
+    """
     spl_cfg = ruleset.get("splice", {})
     spl_col = spl_cfg.get("column", "SpliceAI_maxDS")
     pp3_min = spl_cfg.get("pp3_min", 0.2)
@@ -249,7 +293,7 @@ def _splice_evidence(df: pl.DataFrame, ruleset: dict) -> pl.Series:
             continue
 
         if has_csq and consequence[i] is not None:
-            if _has_consequence(consequence[i], _SPLICE_CANONICAL):
+            if _has_consequence(consequence[i], _NULL_CONSEQUENCES):
                 result.append(None)
                 continue
 
@@ -913,8 +957,13 @@ def _find_partners(
 def _resolve_criteria(row: dict, points_map: dict) -> tuple[list[str], int]:
     """Combine individual acmg_* columns into criteria list and point sum.
 
-    PP3 fires at most once (stronger of missense and splice).
-    BP4 fires at most once (stronger of missense and splice).
+    PP3 and BP4 are one criterion pair and never fire together:
+    - PP3 fires once, at the stronger of missense and splice, when either
+      mechanism is predicted damaging.
+    - BP4 fires only without a PP3. On a variant that changes the protein
+      (missense, in-frame, stop-lost) it comes from the missense predictor alone:
+      the absence of a splice effect is not evidence against such a variant.
+      Elsewhere (synonymous, intronic, non-coding) it comes from SpliceAI.
     """
     criteria = []
     total = 0
@@ -950,6 +999,17 @@ def _resolve_criteria(row: dict, points_map: dict) -> tuple[list[str], int]:
         strength = best[0]
         criteria.append(f"PP3_{_capitalize_strength(strength)}")
         total += points_map.get(strength, 0)
+
+    consequence = row.get("VEP_Consequence")
+    protein_altering = consequence is not None and _has_consequence(
+        consequence, _PROTEIN_ALTERING_CONSEQUENCES
+    )
+    if pp3_entries:
+        bp4_entries = []
+    elif protein_altering:
+        bp4_entries = [
+            (strength, crit) for strength, crit in bp4_entries if crit is missense_criterion
+        ]
 
     if bp4_entries:
         best = max(bp4_entries, key=lambda x: points_map.get(x[0], 0))
@@ -1056,6 +1116,9 @@ def annotate_acmg(
     # Resolve criteria and points per row
     criteria_list = []
     points_list = []
+    consequence_col = (
+        df["VEP_Consequence"].cast(pl.Utf8) if "VEP_Consequence" in df.columns else None
+    )
 
     for i in range(df.height):
         row = {
@@ -1066,6 +1129,7 @@ def annotate_acmg(
             "acmg_pm4_bp3": df["acmg_pm4_bp3"][i],
             "acmg_pvs1": df["acmg_pvs1"][i],
             "acmg_denovo": df["acmg_denovo"][i],
+            "VEP_Consequence": consequence_col[i] if consequence_col is not None else None,
         }
         crit, pts = _resolve_criteria(row, points_map)
         criteria_list.append(";".join(crit) if crit else None)

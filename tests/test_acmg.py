@@ -84,14 +84,68 @@ class TestFrequency:
         result = _freq_status(df, default_ruleset)
         assert result[0] == "absent_low_coverage"
 
-    def test_null_freq_absent_low_coverage(self, default_ruleset):
+    def test_no_gnomad_record(self, default_ruleset):
+        # No record: not seen. The coverage of the site is not known from a sites
+        # table, and the variant is taken as absent.
         df = pl.DataFrame({
             "fafmax_faf95_max_joint": [None],
             "AC_joint": [None],
             "AN_joint": [None],
         }).cast({"fafmax_faf95_max_joint": pl.Float64})
         result = _freq_status(df, default_ruleset)
-        assert result[0] == "absent_low_coverage"
+        assert result[0] == "absent"
+
+    def test_counted_allele_with_zero_faf_is_rare(self, default_ruleset):
+        # A singleton has a filtering AF of 0 and is still in gnomAD.
+        for an in ({"AN_joint": [150000]}, {"AN_genomes": [150000], "AN_exomes": [None]}, {}):
+            df = pl.DataFrame({"fafmax_faf95_max_joint": [0.0], "AC_joint": [1], **an})
+            assert _freq_status(df, default_ruleset)[0] == "rare"
+
+    def test_an_from_genomes_and_exomes(self, default_ruleset):
+        # Tables without AN_joint: gnomAD's joint AN is the sum of its two parts.
+        df = pl.DataFrame({
+            "fafmax_faf95_max_joint": [0.0, 0.0, 0.0, None, 0.0],
+            "AC_joint": [0, 0, 0, None, 0],
+            "AN_genomes": [15000, 15000, 5000, None, None],
+            "AN_exomes": [10000, None, 5000, None, None],
+        }).cast({"fafmax_faf95_max_joint": pl.Float64})
+        result = _freq_status(df, default_ruleset).to_list()
+        assert result == [
+            "absent",               # 25,000 alleles
+            "absent_low_coverage",  # 15,000: a missing part counts as 0
+            "absent_low_coverage",  # 10,000
+            "absent",               # no gnomAD record
+            "absent_low_coverage",  # a record that gives no allele number
+        ]
+
+    def test_an_joint_wins_over_its_parts(self, default_ruleset):
+        df = pl.DataFrame({
+            "fafmax_faf95_max_joint": [0.0], "AC_joint": [0],
+            "AN_joint": [30000], "AN_genomes": [100], "AN_exomes": [100],
+        })
+        assert _freq_status(df, default_ruleset)[0] == "absent"
+
+    def test_an_sum_columns_from_the_ruleset(self, default_ruleset):
+        ruleset = dict(default_ruleset)
+        ruleset["frequency"] = dict(default_ruleset["frequency"], an_sum_columns=["AN_x"])
+        df = pl.DataFrame({
+            "fafmax_faf95_max_joint": [0.0], "AC_joint": [0],
+            "AN_x": [30000], "AN_genomes": [100],
+        })
+        assert _freq_status(df, ruleset)[0] == "absent"
+
+    def test_without_any_an_column(self, default_ruleset):
+        df = pl.DataFrame({"fafmax_faf95_max_joint": [0.0, None], "AC_joint": [0, None]}).cast(
+            {"fafmax_faf95_max_joint": pl.Float64}
+        )
+        assert _freq_status(df, default_ruleset).to_list() == ["absent", "absent"]
+
+    def test_an_parts_are_not_reported_missing(self, default_ruleset):
+        base = {"fafmax_faf95_max_joint": [0.0], "AC_joint": [0], "VEP_Consequence": ["missense_variant"]}
+        with_parts = annotate_acmg(pl.DataFrame({**base, "AN_genomes": [30000]}), default_ruleset)
+        assert "AN_joint" not in (with_parts["acmg_missing"][0] or "")
+        without = annotate_acmg(pl.DataFrame(base), default_ruleset)
+        assert "AN_joint" in without["acmg_missing"][0]
 
     def test_rare(self, default_ruleset):
         df = pl.DataFrame({
@@ -691,6 +745,90 @@ class TestPP3OnceRule:
         result = annotate_acmg(df, default_ruleset)
         criteria = result["acmg_criteria"][0]
         assert "PP3_Supporting" in criteria
+
+
+def _criteria_row(consequence, revel=None, spliceai=None, **extra):
+    data = {
+        "fafmax_faf95_max_joint": [0.001], "AC_joint": [5], "AN_joint": [50000],
+        "REVEL": [revel], "SpliceAI_maxDS": [spliceai],
+        "VEP_Consequence": [consequence], "VEP_HGVSc": [None], "LCR": [None],
+    }
+    data.update({k: [v] for k, v in extra.items()})
+    return pl.DataFrame(data).cast({
+        "VEP_HGVSc": pl.Utf8, "LCR": pl.Utf8,
+        "REVEL": pl.Float64, "SpliceAI_maxDS": pl.Float64,
+    })
+
+
+class TestPP3AndBP4NeverTogether:
+    """Found on real trios (2026-12-08): PP3 from REVEL with BP4 from SpliceAI."""
+
+    def test_damaging_missense_with_low_spliceai_has_no_bp4(self, default_ruleset):
+        result = annotate_acmg(_criteria_row("missense_variant", 0.95, 0.01), default_ruleset)
+        assert result["acmg_criteria"][0] == "PP3_Strong"
+        assert result["acmg_points_auto"][0] == 4
+        # The raw splice value is still written.
+        assert result["acmg_splice"][0].startswith("BP4_Supporting:SpliceAI")
+
+    def test_uninformative_missense_with_low_spliceai_has_no_bp4(self, default_ruleset):
+        result = annotate_acmg(_criteria_row("missense_variant", 0.5, 0.01), default_ruleset)
+        assert result["acmg_criteria"][0] is None
+        assert result["acmg_points_auto"][0] is None
+
+    def test_missense_without_revel_and_low_spliceai_has_no_bp4(self, default_ruleset):
+        result = annotate_acmg(_criteria_row("missense_variant", None, 0.01), default_ruleset)
+        assert result["acmg_criteria"][0] is None
+
+    def test_benign_missense_keeps_its_bp4(self, default_ruleset):
+        result = annotate_acmg(_criteria_row("missense_variant", 0.1, 0.01), default_ruleset)
+        assert result["acmg_criteria"][0] == "BP4_Moderate"
+        assert result["acmg_points_auto"][0] == -2
+
+    def test_benign_missense_with_splice_effect_is_pp3(self, default_ruleset):
+        result = annotate_acmg(_criteria_row("missense_variant", 0.1, 0.6), default_ruleset)
+        assert result["acmg_criteria"][0] == "PP3_Supporting"
+        assert result["acmg_points_auto"][0] == 1
+
+    def test_inframe_with_low_spliceai_has_no_bp4(self, default_ruleset):
+        result = annotate_acmg(_criteria_row("inframe_deletion", None, 0.01), default_ruleset)
+        assert "BP4" not in (result["acmg_criteria"][0] or "")
+
+    def test_synonymous_with_low_spliceai_keeps_bp4_and_bp7(self, default_ruleset):
+        result = annotate_acmg(_criteria_row("synonymous_variant", None, 0.01), default_ruleset)
+        assert result["acmg_criteria"][0] == "BP4_Supporting;BP7"
+        assert result["acmg_points_auto"][0] == -2
+
+    def test_intronic_with_low_spliceai_keeps_bp4(self, default_ruleset):
+        result = annotate_acmg(
+            _criteria_row("intron_variant", None, 0.01, VEP_HGVSc="ENST1.1:c.100+3A>G"),
+            default_ruleset,
+        )
+        assert "BP4_Supporting" in result["acmg_criteria"][0]
+
+    def test_missense_on_a_splice_region_row(self, default_ruleset):
+        result = annotate_acmg(
+            _criteria_row("missense_variant&splice_region_variant", 0.95, 0.01),
+            default_ruleset,
+        )
+        assert result["acmg_criteria"][0] == "PP3_Strong"
+
+
+class TestNoSpliceEvidenceOnLossOfFunction:
+    """Found on real trios (2026-12-08): BP4 from SpliceAI on PVS1 candidates."""
+
+    @pytest.mark.parametrize("consequence", [
+        "stop_gained", "frameshift_variant", "start_lost",
+        "splice_donor_variant", "splice_acceptor_variant",
+        "stop_gained&splice_region_variant",
+    ])
+    @pytest.mark.parametrize("spliceai", [0.01, 0.6])
+    def test_no_splice_criterion(self, default_ruleset, consequence, spliceai):
+        df = _criteria_row(consequence, None, spliceai)
+        assert _splice_evidence(df, default_ruleset)[0] is None
+        result = annotate_acmg(df, default_ruleset)
+        criteria = result["acmg_criteria"][0] or ""
+        assert "BP4" not in criteria and "PP3" not in criteria
+        assert result["acmg_points_auto"][0] is None
 
 
 class TestAnnotateACMG:
