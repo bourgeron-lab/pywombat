@@ -85,14 +85,15 @@ class TestFrequency:
         assert result[0] == "absent_low_coverage"
 
     def test_no_gnomad_record(self, default_ruleset):
-        # No record: not seen, and the coverage of the site is not known.
+        # No record: not seen. The coverage of the site is not known from a sites
+        # table, and the variant is taken as absent.
         df = pl.DataFrame({
             "fafmax_faf95_max_joint": [None],
             "AC_joint": [None],
             "AN_joint": [None],
         }).cast({"fafmax_faf95_max_joint": pl.Float64})
         result = _freq_status(df, default_ruleset)
-        assert result[0] == "absent_no_record"
+        assert result[0] == "absent"
 
     def test_counted_allele_with_zero_faf_is_rare(self, default_ruleset):
         # A singleton has a filtering AF of 0 and is still in gnomAD.
@@ -113,7 +114,7 @@ class TestFrequency:
             "absent",               # 25,000 alleles
             "absent_low_coverage",  # 15,000: a missing part counts as 0
             "absent_low_coverage",  # 10,000
-            "absent_no_record",
+            "absent",               # no gnomAD record
             "absent_low_coverage",  # a record that gives no allele number
         ]
 

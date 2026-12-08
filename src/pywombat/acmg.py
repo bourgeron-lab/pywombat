@@ -141,15 +141,16 @@ def _to_float(value) -> Optional[float]:
 
 
 def _freq_status(df: pl.DataFrame, ruleset: dict) -> pl.Series:
-    """Classify each row as absent, absent_low_coverage, absent_no_record, rare, or BA1.
+    """Classify each row as absent, absent_low_coverage, rare, or BA1.
 
     With no filtering allele frequency above zero:
     - ``rare``: gnomAD counts the allele (AC > 0);
-    - ``absent``: a gnomAD record with no allele counted and enough alleles looked at;
-    - ``absent_low_coverage``: such a record with too few alleles looked at;
-    - ``absent_no_record``: no gnomAD record at all, so no allele number either.
-      The variant was not seen, and how well the site was covered is not known
-      from a sites table.
+    - ``absent``: no gnomAD record at all, or a record with no allele counted and
+      enough alleles looked at. A variant without a record has no allele number:
+      it was not seen, and a sites table does not say how well the site was
+      covered, so it is taken as absent;
+    - ``absent_low_coverage``: a record with no allele counted and too few
+      alleles looked at.
     Without any allele number column, a variant gnomAD does not count is ``absent``.
     """
     freq_cfg = ruleset.get("frequency", {})
@@ -192,9 +193,9 @@ def _freq_status(df: pl.DataFrame, ruleset: dict) -> pl.Series:
         parts = [_to_float(values[i]) for values in an_lists]
         parts = [v for v in parts if v is not None]
         if not parts:
-            # No allele number: no gnomAD record (or, with the count at 0, a
-            # record that does not say how many alleles were looked at).
-            result.append("absent_no_record" if ac_v is None else "absent_low_coverage")
+            # No allele number: no gnomAD record (absent), or, with the count at
+            # 0, a record that does not say how many alleles were looked at.
+            result.append("absent" if ac_v is None else "absent_low_coverage")
         elif sum(parts) >= an_threshold:
             result.append("absent")
         else:

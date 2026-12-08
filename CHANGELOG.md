@@ -24,9 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - a variant gnomAD counts (AC > 0) with a filtering AF of 0, a singleton for instance, is
     `rare`, not `absent`;
   - a record with no allele counted is `absent` or `absent_low_coverage` by its AN;
-  - a variant with no gnomAD record is `absent_no_record`, a new value: it was not seen, and
-    a sites table does not say how well the site was covered (it was `absent_low_coverage`
-    when `AN_joint` existed, `absent` when it did not).
+  - a variant with no gnomAD record is `absent`: it was not seen, and a sites table does not
+    say how well the site was covered (it was `absent_low_coverage` when `AN_joint` existed).
 - **No splice PP3/BP4 on loss-of-function consequences.** Frameshift, stop-gained and
   start-lost variants got BP4 for a low SpliceAI score (and PP3 for a high one), as only
   canonical splice sites were left out. They are assessed through PVS1.
