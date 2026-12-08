@@ -648,85 +648,264 @@ def _denovo_status(
     return pl.Series("acmg_denovo", result, dtype=pl.Utf8)
 
 
-def _phase_pair(denovo_a: Optional[str], denovo_b: Optional[str]) -> str:
+_ORIGIN_OF_INHERITED = {
+    "inherited_paternal": "paternal",
+    "inherited_maternal": "maternal",
+}
+
+_PARTNER_DEFAULTS = {
+    "impacts": ["HIGH", "MODERATE"],
+    "clinvar": True,
+    "sample_dp_min": 10,
+    "sample_gq_min": 19,
+}
+
+# ClinVar significance holding (likely_)pathogenic as a term of its own, which
+# "conflicting_classifications_of_pathogenicity" does not.
+_CLINVAR_PATHOGENIC = r"(?i)(^|[&,/|;])(likely_)?pathogenic"
+
+_VARIANT_COLS = ["#CHROM", "POS", "REF", "ALT"]
+
+
+def _haplotype(status: Optional[str], origin: Optional[str]) -> Optional[str]:
+    """Return the parental haplotype a variant sits on, when it is known.
+
+    An inherited variant is on the haplotype of the parent who gave it. A de novo
+    variant is on either one: only a parent of origin (``paternal``/``maternal``,
+    from read-backed phasing) says which.
+    """
+    if status in _ORIGIN_OF_INHERITED:
+        return _ORIGIN_OF_INHERITED[status]
+    if status == "de_novo" and origin is not None:
+        o = str(origin).strip().lower()
+        if o in ("paternal", "maternal"):
+            return o
+    return None
+
+
+def _phase_pair(
+    denovo_a: Optional[str],
+    denovo_b: Optional[str],
+    origin_a: Optional[str] = None,
+    origin_b: Optional[str] = None,
+) -> str:
     """Determine phase between two variants from their inheritance status.
 
-    Returns 'trans', 'cis', or 'unknown'.
+    Returns 'trans', 'cis', or 'unknown'. A de novo variant paired with an
+    inherited one (or with another de novo) is 'unknown' unless its parent of
+    origin is given: it arises on either parental haplotype.
     """
-    if denovo_a is None or denovo_b is None:
+    hap_a = _haplotype(denovo_a, origin_a)
+    hap_b = _haplotype(denovo_b, origin_b)
+    if hap_a is None or hap_b is None:
         return "unknown"
-    if denovo_a.startswith("not_testable") or denovo_b.startswith("not_testable"):
-        return "unknown"
-    if denovo_a == "inherited_both" or denovo_b == "inherited_both":
-        return "unknown"
-
-    if "inherited_paternal" in (denovo_a, denovo_b) and "inherited_maternal" in (denovo_a, denovo_b):
-        return "trans"
-    if denovo_a == denovo_b == "inherited_paternal":
-        return "cis"
-    if denovo_a == denovo_b == "inherited_maternal":
-        return "cis"
-
-    if denovo_a == "de_novo" or denovo_b == "de_novo":
-        other = denovo_b if denovo_a == "de_novo" else denovo_a
-        if other in ("inherited_paternal", "inherited_maternal"):
-            return "trans"
-
-    return "unknown"
+    return "cis" if hap_a == hap_b else "trans"
 
 
-def _find_partners(df: pl.DataFrame) -> pl.Series:
+def _gene_column(table_cols, family_cols=None) -> Optional[str]:
+    """The column partners are grouped by: the Ensembl gene ID when every source has it."""
+    for col in ("VEP_Gene", "VEP_SYMBOL"):
+        if col in table_cols and (family_cols is None or col in family_cols):
+            return col
+    return None
+
+
+def _usable_gene(value) -> bool:
+    return value is not None and str(value) not in ("", ".")
+
+
+def partner_candidates(
+    family_parquet: Path,
+    table_df: pl.DataFrame,
+    ruleset: dict,
+    pedigree_df: Optional[pl.DataFrame] = None,
+    dnm_config: Optional[dict] = None,
+) -> Optional[pl.DataFrame]:
+    """Collect the variants of the family Parquet that can be a partner of a table row.
+
+    The table holds what one filter config kept, so a second hit that another
+    config keeps, or that no config keeps, is not in it. The family Parquet holds
+    every rare variant: this reads, for the genes and samples of the table, the
+    variants the sample carries that could matter in a recessive pair
+    (ruleset ``partners`` block; by default HIGH or MODERATE impact, a SpliceAI
+    score at the ruleset's PP3 cut-off, or a ClinVar (likely) pathogenic record),
+    and labels each with its frequency and inheritance status.
+
+    Returns one row per sample, gene and variant with ``sample``, the gene column,
+    the variant columns, ``acmg_freq`` and ``acmg_denovo``; or None when the
+    Parquet or the table lacks the columns needed.
+    """
+    from pywombat.formatting import format_bcftools_tsv_minimal
+
+    table_cols = set(table_df.columns)
+    if "sample" not in table_cols or not set(_VARIANT_COLS).issubset(table_cols):
+        return None
+
+    lazy = pl.scan_parquet(family_parquet)
+    family_cols = lazy.collect_schema().names()
+    family_set = set(family_cols)
+    if not set(_VARIANT_COLS).issubset(family_set):
+        return None
+    gene_col = _gene_column(table_cols, family_set)
+    if gene_col is None:
+        return None
+
+    genes = [
+        g for g in table_df[gene_col].cast(pl.Utf8).unique().to_list() if _usable_gene(g)
+    ]
+    samples = [s for s in table_df["sample"].cast(pl.Utf8).unique().to_list() if s is not None]
+    if not genes or not samples:
+        return None
+
+    cfg = dict(_PARTNER_DEFAULTS)
+    cfg.update(ruleset.get("partners", {}) or {})
+    splice_cfg = ruleset.get("splice", {})
+    splice_col = splice_cfg.get("column", "SpliceAI_maxDS")
+    splice_min = cfg.get("splice_min", splice_cfg.get("pp3_min", 0.2))
+
+    lazy = lazy.filter(pl.col(gene_col).cast(pl.Utf8).is_in(genes))
+
+    universe = []
+    if cfg.get("impacts") and "VEP_IMPACT" in family_set:
+        universe.append(pl.col("VEP_IMPACT").cast(pl.Utf8).is_in(list(cfg["impacts"])))
+    if splice_min is not None and splice_col in family_set:
+        universe.append(
+            pl.col(splice_col).cast(pl.Float64, strict=False).fill_null(-1.0) >= float(splice_min)
+        )
+    if cfg.get("clinvar") and "VEP_CLIN_SIG" in family_set:
+        universe.append(
+            pl.col("VEP_CLIN_SIG").cast(pl.Utf8).fill_null("").str.contains(_CLINVAR_PATHOGENIC)
+        )
+    if universe:
+        keep = universe[0]
+        for expr in universe[1:]:
+            keep = keep | expr
+        lazy = lazy.filter(keep)
+
+    freq_cfg = ruleset.get("frequency", {})
+    freq_cols = [
+        freq_cfg.get("column", "fafmax_faf95_max_joint"),
+        freq_cfg.get("ac_column", "AC_joint"),
+        freq_cfg.get("an_column", "AN_joint"),
+    ]
+    sample_cols = [
+        c for c in family_cols
+        if ":" in c and not c.startswith(("VEP_", "AF", "AC"))
+    ]
+    if not sample_cols:
+        return None
+    keep_cols = _VARIANT_COLS + [gene_col] + [c for c in freq_cols if c in family_set]
+    wide = lazy.select(keep_cols + sample_cols).unique().collect()
+    if wide.height == 0:
+        return None
+
+    melted = format_bcftools_tsv_minimal(wide, pedigree_df)
+    melted = melted.filter(
+        pl.col("sample").cast(pl.Utf8).is_in(samples)
+        & pl.col("sample_gt").cast(pl.Utf8).fill_null("").str.contains("1")
+        & (pl.col("sample_dp").cast(pl.Float64, strict=False).fill_null(0.0)
+           >= float(cfg.get("sample_dp_min", 0)))
+        & (pl.col("sample_gq").cast(pl.Float64, strict=False).fill_null(0.0)
+           >= float(cfg.get("sample_gq_min", 0)))
+    )
+    if melted.height == 0:
+        return None
+
+    melted = melted.with_columns([
+        _freq_status(melted, ruleset),
+        _denovo_status(melted, ruleset, dnm_config),
+    ])
+    return (
+        melted.select(["sample", gene_col] + _VARIANT_COLS + ["acmg_freq", "acmg_denovo"])
+        .unique(subset=["sample", gene_col] + _VARIANT_COLS, keep="first")
+        .sort(["#CHROM", "POS", "REF", "ALT"])
+    )
+
+
+def _find_partners(
+    df: pl.DataFrame, candidates: Optional[pl.DataFrame] = None
+) -> pl.Series:
     """Find partner variants in the same gene for compound heterozygosity.
 
-    Groups by (VEP_SYMBOL, sample) and determines phase from inheritance.
+    A partner is another variant of the same gene in the same sample. The pool is
+    the table's own rows plus ``candidates`` (from :func:`partner_candidates`,
+    the family Parquet), so a partner need not have passed the table's filter.
+    Phase comes from the inheritance status; an optional ``denovo_origin`` column
+    of the table (``paternal``/``maternal``) phases its de novo variants.
     BA1 variants are excluded as partners.
     """
     n = df.height
     cols = set(df.columns)
 
-    required = {"VEP_SYMBOL", "sample", "#CHROM", "POS", "REF", "ALT"}
-    if not required.issubset(cols):
+    gene_col = _gene_column(
+        cols, set(candidates.columns) if candidates is not None else None
+    )
+    required = {"sample", "#CHROM", "POS", "REF", "ALT"}
+    if gene_col is None or not required.issubset(cols):
         return pl.Series("acmg_partners", [None] * n, dtype=pl.Utf8)
 
-    gene = df["VEP_SYMBOL"].cast(pl.Utf8)
-    sample = df["sample"].cast(pl.Utf8)
-    chrom = df["#CHROM"].cast(pl.Utf8)
-    pos = df["POS"].cast(pl.Utf8)
-    ref = df["REF"].cast(pl.Utf8)
-    alt = df["ALT"].cast(pl.Utf8)
+    def _column(frame: pl.DataFrame, name: str) -> list:
+        if name not in frame.columns:
+            return [None] * frame.height
+        return frame[name].cast(pl.Utf8).to_list()
 
-    has_denovo = "acmg_denovo" in cols
-    denovo = df["acmg_denovo"].cast(pl.Utf8) if has_denovo else None
+    def _variants(frame: pl.DataFrame) -> list:
+        return list(zip(*(_column(frame, c) for c in _VARIANT_COLS)))
 
-    has_freq = "acmg_freq" in cols
-    freq = df["acmg_freq"].cast(pl.Utf8) if has_freq else None
+    gene = _column(df, gene_col)
+    sample = _column(df, "sample")
+    variant = _variants(df)
+    denovo = _column(df, "acmg_denovo")
+    freq = _column(df, "acmg_freq")
+    origin = _column(df, "denovo_origin")
 
-    groups: dict[tuple, list[int]] = {}
+    # (gene, sample) -> {variant: (status, freq)}; the table's rows first, since
+    # they carry the status the row itself shows.
+    pool: dict[tuple, dict[tuple, tuple]] = {}
+    origins: dict[tuple, str] = {}
     for i in range(n):
-        g = gene[i]
-        s = sample[i]
-        if g is None or g in ("", "."):
+        if not _usable_gene(gene[i]):
             continue
-        groups.setdefault((g, s), []).append(i)
+        pool.setdefault((gene[i], sample[i]), {}).setdefault(variant[i], (denovo[i], freq[i]))
+        if origin[i] is not None:
+            origins[(sample[i], variant[i])] = origin[i]
+
+    if candidates is not None and candidates.height:
+        c_gene = _column(candidates, gene_col)
+        c_sample = _column(candidates, "sample")
+        c_variant = _variants(candidates)
+        c_denovo = _column(candidates, "acmg_denovo")
+        c_freq = _column(candidates, "acmg_freq")
+        for j in range(candidates.height):
+            key = (c_gene[j], c_sample[j])
+            if key in pool:
+                pool[key].setdefault(c_variant[j], (c_denovo[j], c_freq[j]))
+
+    def _order(v: tuple):
+        try:
+            return (v[0], int(v[1]), v[2], v[3])
+        except (TypeError, ValueError):
+            return (v[0], 0, v[2], v[3])
 
     result: list[Optional[str]] = [None] * n
-
-    for indices in groups.values():
-        if len(indices) < 2:
+    for i in range(n):
+        if not _usable_gene(gene[i]):
             continue
-        for i in indices:
-            partners = []
-            for j in indices:
-                if j == i:
-                    continue
-                if has_freq and freq[j] == "BA1":
-                    continue
-                phase = _phase_pair(
-                    denovo[i] if denovo is not None else None,
-                    denovo[j] if denovo is not None else None,
-                )
-                partners.append(f"{chrom[j]}:{pos[j]}:{ref[j]}:{alt[j]}({phase})")
-            result[i] = ";".join(partners) if partners else None
+        partners = []
+        others = pool.get((gene[i], sample[i]), {})
+        for other in sorted(others, key=_order):
+            if other == variant[i]:
+                continue
+            other_status, other_freq = others[other]
+            if other_freq == "BA1":
+                continue
+            phase = _phase_pair(
+                denovo[i], other_status,
+                origins.get((sample[i], variant[i])),
+                origins.get((sample[i], other)),
+            )
+            partners.append(f"{other[0]}:{other[1]}:{other[2]}:{other[3]}({phase})")
+        result[i] = ";".join(partners) if partners else None
 
     return pl.Series("acmg_partners", result, dtype=pl.Utf8)
 
@@ -824,6 +1003,8 @@ def annotate_acmg(
     df: pl.DataFrame,
     ruleset: dict,
     dnm_config: Optional[dict] = None,
+    family_parquet: Optional[Path] = None,
+    pedigree_df: Optional[pl.DataFrame] = None,
 ) -> pl.DataFrame:
     """Add ACMG evidence columns to a filtered DataFrame.
 
@@ -831,6 +1012,10 @@ def annotate_acmg(
         df: Filtered variant DataFrame (one row per variant×sample)
         ruleset: Parsed ruleset dict (from load_ruleset)
         dnm_config: Optional DNM filter config (for PAR/Y regions and thresholds)
+        family_parquet: Optional prepared family Parquet. With it, phase partners
+            are looked up among every rare variant of the family, not only among
+            the rows of ``df``.
+        pedigree_df: Optional pedigree (read_pedigree), for the partners' phase
 
     Returns:
         DataFrame with acmg_* columns appended
@@ -860,7 +1045,12 @@ def annotate_acmg(
         denovo_series,
     ])
 
-    partners_series = _find_partners(df)
+    candidates = None
+    if family_parquet is not None:
+        candidates = partner_candidates(
+            family_parquet, df, ruleset, pedigree_df=pedigree_df, dnm_config=dnm_config
+        )
+    partners_series = _find_partners(df, candidates)
     df = df.with_columns([partners_series])
 
     # Resolve criteria and points per row

@@ -19,6 +19,7 @@ from pywombat.acmg import (
     _denovo_status,
     _phase_pair,
     _find_partners,
+    partner_candidates,
     _parse_intron_offset,
     _has_consequence,
 )
@@ -961,11 +962,25 @@ class TestPhasePair:
     def test_maternal_maternal_is_cis(self):
         assert _phase_pair("inherited_maternal", "inherited_maternal") == "cis"
 
-    def test_de_novo_inherited_paternal_is_trans(self):
-        assert _phase_pair("de_novo", "inherited_paternal") == "trans"
+    def test_de_novo_inherited_is_unknown_without_origin(self):
+        # A de novo variant arises on either parental haplotype.
+        assert _phase_pair("de_novo", "inherited_paternal") == "unknown"
+        assert _phase_pair("inherited_maternal", "de_novo") == "unknown"
 
-    def test_inherited_maternal_de_novo_is_trans(self):
-        assert _phase_pair("inherited_maternal", "de_novo") == "trans"
+    def test_de_novo_with_origin_and_inherited(self):
+        assert _phase_pair("de_novo", "inherited_paternal", "paternal") == "cis"
+        assert _phase_pair("de_novo", "inherited_maternal", "paternal") == "trans"
+        assert _phase_pair("inherited_maternal", "de_novo", None, "maternal") == "cis"
+        assert _phase_pair("inherited_paternal", "de_novo", None, "Maternal") == "trans"
+
+    def test_two_de_novo_with_origins(self):
+        assert _phase_pair("de_novo", "de_novo", "paternal", "paternal") == "cis"
+        assert _phase_pair("de_novo", "de_novo", "paternal", "maternal") == "trans"
+        assert _phase_pair("de_novo", "de_novo", "paternal", None) == "unknown"
+
+    def test_origin_ignored_for_inherited_and_unreadable(self):
+        assert _phase_pair("inherited_paternal", "inherited_maternal", "maternal") == "trans"
+        assert _phase_pair("de_novo", "inherited_paternal", "unknown") == "unknown"
 
     def test_de_novo_de_novo_is_unknown(self):
         assert _phase_pair("de_novo", "de_novo") == "unknown"
@@ -1114,7 +1129,7 @@ class TestFindPartners:
         parts_0 = result[0].split(";")
         assert len(parts_0) == 2
         assert "chr1:200:G:C(trans)" in parts_0
-        assert "chr1:300:C:G(trans)" in parts_0
+        assert "chr1:300:C:G(unknown)" in parts_0
 
     def test_no_denovo_column_gives_unknown_phase(self):
         df = _partner_df([
@@ -1143,6 +1158,227 @@ class TestFindPartners:
         ])
         result = _find_partners(df)
         assert result[0] == "chr1:200:G:C(trans)"
+
+
+    def test_same_variant_on_two_rows_is_not_its_own_partner(self):
+        # One variant on two transcript rows of the gene.
+        df = _partner_df([
+            {"#CHROM": "chr1", "POS": "100", "REF": "A", "ALT": "T",
+             "VEP_SYMBOL": "BRCA1", "sample": "Child1",
+             "acmg_denovo": "inherited_paternal"},
+            {"#CHROM": "chr1", "POS": "100", "REF": "A", "ALT": "T",
+             "VEP_SYMBOL": "BRCA1", "sample": "Child1",
+             "acmg_denovo": "inherited_paternal"},
+            {"#CHROM": "chr1", "POS": "200", "REF": "G", "ALT": "C",
+             "VEP_SYMBOL": "BRCA1", "sample": "Child1",
+             "acmg_denovo": "inherited_maternal"},
+        ])
+        result = _find_partners(df)
+        assert result[0] == "chr1:200:G:C(trans)"
+        assert result[1] == "chr1:200:G:C(trans)"
+        assert result[2] == "chr1:100:A:T(trans)"
+
+    def test_denovo_origin_column_phases_a_de_novo(self):
+        rows = [
+            {"#CHROM": "chr1", "POS": "100", "REF": "A", "ALT": "T",
+             "VEP_SYMBOL": "BRCA1", "sample": "Child1",
+             "acmg_denovo": "de_novo", "denovo_origin": "paternal"},
+            {"#CHROM": "chr1", "POS": "200", "REF": "G", "ALT": "C",
+             "VEP_SYMBOL": "BRCA1", "sample": "Child1",
+             "acmg_denovo": "inherited_maternal", "denovo_origin": None},
+        ]
+        result = _find_partners(_partner_df(rows))
+        assert result[0] == "chr1:200:G:C(trans)"
+        assert result[1] == "chr1:100:A:T(trans)"
+        rows[1]["acmg_denovo"] = "inherited_paternal"
+        result = _find_partners(_partner_df(rows))
+        assert result[0] == "chr1:200:G:C(cis)"
+
+    def test_gene_id_preferred_over_symbol(self):
+        # Two genes sharing a symbol are told apart by their Ensembl ID.
+        df = _partner_df([
+            {"#CHROM": "chr1", "POS": "100", "REF": "A", "ALT": "T",
+             "VEP_SYMBOL": "DUP", "VEP_Gene": "ENSG1", "sample": "Child1"},
+            {"#CHROM": "chr1", "POS": "200", "REF": "G", "ALT": "C",
+             "VEP_SYMBOL": "DUP", "VEP_Gene": "ENSG2", "sample": "Child1"},
+        ])
+        result = _find_partners(df)
+        assert result[0] is None
+        assert result[1] is None
+
+
+_TRIO_PED = pl.DataFrame({
+    "sample_id": ["Child1", "Father1", "Mother1"],
+    "father_id": ["Father1", None, None],
+    "mother_id": ["Mother1", None, None],
+    "sex": ["1", "1", "2"],
+})
+
+_HET = "0/1:30:99:15,15"
+_REF = "0/0:30:99:30,0"
+
+
+def _family_parquet(tmp_path, rows):
+    """Write a prepared family Parquet: one row per variant and transcript.
+
+    Each row: (pos, gene, impact, child, father, mother) plus optional overrides.
+    """
+    data = {
+        "#CHROM": [], "POS": [], "REF": [], "ALT": [],
+        "Child1:GT:Child1:DP:Child1:GQ:Child1:AD": [],
+        "Father1:GT:Father1:DP:Father1:GQ:Father1:AD": [],
+        "Mother1:GT:Mother1:DP:Mother1:GQ:Mother1:AD": [],
+        "VEP_SYMBOL": [], "VEP_IMPACT": [], "VEP_CLIN_SIG": [],
+        "SpliceAI_maxDS": [], "fafmax_faf95_max_joint": [],
+        "AC_joint": [], "AN_joint": [],
+    }
+    for r in rows:
+        data["#CHROM"].append("chr1")
+        data["POS"].append(r["pos"])
+        data["REF"].append("A")
+        data["ALT"].append("T")
+        data["Child1:GT:Child1:DP:Child1:GQ:Child1:AD"].append(r.get("child", _HET))
+        data["Father1:GT:Father1:DP:Father1:GQ:Father1:AD"].append(r.get("father", _REF))
+        data["Mother1:GT:Mother1:DP:Mother1:GQ:Mother1:AD"].append(r.get("mother", _REF))
+        data["VEP_SYMBOL"].append(r.get("gene", "GENE1"))
+        data["VEP_IMPACT"].append(r.get("impact", "MODERATE"))
+        data["VEP_CLIN_SIG"].append(r.get("clinvar", "."))
+        data["SpliceAI_maxDS"].append(r.get("spliceai"))
+        data["fafmax_faf95_max_joint"].append(r.get("faf", 0.0001))
+        data["AC_joint"].append(5)
+        data["AN_joint"].append(50000)
+    path = tmp_path / "family.parquet"
+    pl.DataFrame(
+        data, schema_overrides={"SpliceAI_maxDS": pl.Float64}
+    ).write_parquet(path)
+    return path
+
+
+def _table_row(pos, status, gene="GENE1"):
+    return {"#CHROM": "chr1", "POS": pos, "REF": "A", "ALT": "T",
+            "VEP_SYMBOL": gene, "sample": "Child1",
+            "acmg_denovo": status, "acmg_freq": "rare"}
+
+
+class TestPartnersFromFamilyParquet:
+    """A partner need not be in the filtered table (pywombat Roadmap, 2026-12-08)."""
+
+    def test_partner_outside_the_table_is_found(self, tmp_path, default_ruleset):
+        # The table holds the paternal LoF only; the maternal missense was kept
+        # by another config, or by none.
+        parquet = _family_parquet(tmp_path, [
+            {"pos": 100, "impact": "HIGH", "father": _HET},
+            {"pos": 200, "impact": "MODERATE", "mother": _HET},
+        ])
+        table = _partner_df([_table_row(100, "inherited_paternal")])
+        assert _find_partners(table)[0] is None
+        cands = partner_candidates(parquet, table, default_ruleset, _TRIO_PED)
+        assert _find_partners(table, cands)[0] == "chr1:200:A:T(trans)"
+
+    def test_cis_partner_from_the_same_parent(self, tmp_path, default_ruleset):
+        parquet = _family_parquet(tmp_path, [
+            {"pos": 100, "impact": "HIGH", "father": _HET},
+            {"pos": 200, "father": _HET},
+        ])
+        table = _partner_df([_table_row(100, "inherited_paternal")])
+        cands = partner_candidates(parquet, table, default_ruleset, _TRIO_PED)
+        assert _find_partners(table, cands)[0] == "chr1:200:A:T(cis)"
+
+    def test_de_novo_partner_is_unknown(self, tmp_path, default_ruleset):
+        parquet = _family_parquet(tmp_path, [
+            {"pos": 100, "impact": "HIGH", "father": _HET},
+            {"pos": 200},
+        ])
+        table = _partner_df([_table_row(100, "inherited_paternal")])
+        cands = partner_candidates(parquet, table, default_ruleset, _TRIO_PED)
+        assert cands.filter(pl.col("POS") == 200)["acmg_denovo"][0] == "de_novo"
+        assert _find_partners(table, cands)[0] == "chr1:200:A:T(unknown)"
+
+    def test_universe_keeps_splice_and_clinvar_drops_the_rest(self, tmp_path, default_ruleset):
+        parquet = _family_parquet(tmp_path, [
+            {"pos": 100, "impact": "HIGH", "father": _HET},
+            {"pos": 200, "impact": "MODIFIER", "mother": _HET},
+            {"pos": 300, "impact": "LOW", "mother": _HET, "spliceai": 0.35},
+            {"pos": 400, "impact": "MODIFIER", "mother": _HET,
+             "clinvar": "likely_pathogenic"},
+            {"pos": 500, "impact": "MODIFIER", "mother": _HET,
+             "clinvar": "conflicting_classifications_of_pathogenicity"},
+            {"pos": 600, "impact": "LOW", "mother": _HET, "spliceai": 0.1},
+        ])
+        table = _partner_df([_table_row(100, "inherited_paternal")])
+        cands = partner_candidates(parquet, table, default_ruleset, _TRIO_PED)
+        assert _find_partners(table, cands)[0] == (
+            "chr1:300:A:T(trans);chr1:400:A:T(trans)"
+        )
+
+    def test_not_carried_low_quality_ba1_and_other_gene_are_left_out(
+        self, tmp_path, default_ruleset
+    ):
+        parquet = _family_parquet(tmp_path, [
+            {"pos": 100, "impact": "HIGH", "father": _HET},
+            {"pos": 200, "child": _REF, "mother": _HET},
+            {"pos": 300, "child": "0/1:5:99:3,2", "mother": _HET},
+            {"pos": 400, "child": "0/1:30:10:15,15", "mother": _HET},
+            {"pos": 500, "mother": _HET, "faf": 0.2},
+            {"pos": 600, "mother": _HET, "gene": "GENE2"},
+        ])
+        table = _partner_df([_table_row(100, "inherited_paternal")])
+        cands = partner_candidates(parquet, table, default_ruleset, _TRIO_PED)
+        assert _find_partners(table, cands)[0] is None
+
+    def test_variant_on_two_transcripts_listed_once(self, tmp_path, default_ruleset):
+        parquet = _family_parquet(tmp_path, [
+            {"pos": 100, "impact": "HIGH", "father": _HET},
+            {"pos": 200, "mother": _HET},
+            {"pos": 200, "mother": _HET, "impact": "HIGH"},
+        ])
+        table = _partner_df([_table_row(100, "inherited_paternal")])
+        cands = partner_candidates(parquet, table, default_ruleset, _TRIO_PED)
+        assert _find_partners(table, cands)[0] == "chr1:200:A:T(trans)"
+
+    def test_without_pedigree_phase_is_unknown(self, tmp_path, default_ruleset):
+        parquet = _family_parquet(tmp_path, [
+            {"pos": 100, "impact": "HIGH", "father": _HET},
+            {"pos": 200, "mother": _HET},
+        ])
+        table = _partner_df([_table_row(100, "inherited_paternal")])
+        cands = partner_candidates(parquet, table, default_ruleset)
+        assert _find_partners(table, cands)[0] == "chr1:200:A:T(unknown)"
+
+    def test_ruleset_partners_block_overrides_the_universe(self, tmp_path, default_ruleset):
+        parquet = _family_parquet(tmp_path, [
+            {"pos": 100, "impact": "HIGH", "father": _HET},
+            {"pos": 200, "impact": "MODERATE", "mother": _HET},
+        ])
+        table = _partner_df([_table_row(100, "inherited_paternal")])
+        ruleset = dict(default_ruleset, partners={"impacts": ["HIGH"]})
+        assert partner_candidates(parquet, table, ruleset, _TRIO_PED).height == 1
+        cands = partner_candidates(parquet, table, ruleset, _TRIO_PED)
+        assert _find_partners(table, cands)[0] is None
+
+    def test_annotate_acmg_reads_the_family_parquet(self, tmp_path, default_ruleset):
+        parquet = _family_parquet(tmp_path, [
+            {"pos": 100, "impact": "HIGH", "father": _HET},
+            {"pos": 200, "mother": _HET},
+        ])
+        table = pl.DataFrame({
+            "#CHROM": ["chr1"], "POS": [100], "REF": ["A"], "ALT": ["T"],
+            "VEP_SYMBOL": ["GENE1"], "sample": ["Child1"],
+            "VEP_Consequence": ["stop_gained"],
+            "fafmax_faf95_max_joint": [0.0001], "AC_joint": [5], "AN_joint": [50000],
+            "father": ["Father1"], "mother": ["Mother1"], "sex": ["1"],
+            "father_gt": ["0/1"], "father_dp": ["30"], "father_gq": ["99"],
+            "father_vaf": [0.5],
+            "mother_gt": ["0/0"], "mother_dp": ["30"], "mother_gq": ["99"],
+            "mother_vaf": [0.0],
+        })
+        without = annotate_acmg(table, default_ruleset)
+        assert without["acmg_partners"][0] is None
+        result = annotate_acmg(
+            table, default_ruleset, family_parquet=parquet, pedigree_df=_TRIO_PED
+        )
+        assert result["acmg_denovo"][0] == "inherited_paternal"
+        assert result["acmg_partners"][0] == "chr1:200:A:T(trans)"
 
 
 class TestAnnotateACMGPartners:

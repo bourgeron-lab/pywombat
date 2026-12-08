@@ -7,8 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **ACMG phase partners are looked up in the family Parquet**, as designed. `acmg_partners`
+  listed only the other rows of the filtered table, so a second hit kept by another config,
+  or by none, was missed. With a Parquet input, `wombat filter --acmg-ruleset` now also reads
+  the family Parquet for the genes and samples of the table: variants the sample carries
+  (DP >= 10, GQ >= 19) of HIGH or MODERATE impact, with SpliceAI at the ruleset's PP3 cut-off,
+  or (likely) pathogenic in ClinVar, each labelled with its inheritance. A `partners` block in
+  the ruleset overrides these defaults (`impacts`, `splice_min`, `clinvar`, `sample_dp_min`,
+  `sample_gq_min`). `wombat acmg` takes `--family-parquet` (with `-p`) for the same lookup;
+  a TSV input still sees the table's rows only.
+- **A de novo variant and an inherited one are no longer called `trans`.** A de novo variant
+  arises on either parental haplotype, so the phase is `unknown`, unless the table has a
+  `denovo_origin` column (`paternal` or `maternal`, from read-backed phasing), which gives
+  `cis` or `trans`; two de novo variants with origins are phased the same way.
+- A variant on several transcript rows of a gene is no longer listed as its own partner, and
+  each partner is listed once, in position order.
+
 ### Changed
 
+- Partners are grouped by `VEP_Gene` (Ensembl ID) when the table has it, by `VEP_SYMBOL`
+  otherwise.
 - Tests: the `wombat freq` reference (`tests/freq/tables/C.results.L.sites_join.*`, formerly
   `C.results.L.freq_tables.*`, identical content) is written by `tests/freq/build_fixture.py`
   with a plain Polars join, since ghfc-ngs dropped `freq_tables wombat` when `FREQ_WOMBAT` moved

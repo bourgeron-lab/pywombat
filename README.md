@@ -800,7 +800,7 @@ The following columns are considered stable and can be relied upon by downstream
 | `acmg_pm4_bp3` | `--acmg-ruleset` provided | `PM4_candidate` or `BP3_candidate` for in-frame variants |
 | `acmg_pvs1` | `--acmg-ruleset` provided | PVS1 candidate strength or `review:<reason>` for null-consequence variants |
 | `acmg_denovo` | `--acmg-ruleset` + pedigree | Inheritance status: `de_novo`, `inherited_paternal`, `inherited_maternal`, `inherited_both`, `not_testable:<reason>` |
-| `acmg_partners` | `--acmg-ruleset` provided | Other rare variants in the same gene for this sample, with phase (e.g. `chr2:166245012:G:A(trans)`) |
+| `acmg_partners` | `--acmg-ruleset` provided | Other rare variants in the same gene for this sample, with phase `trans`, `cis` or `unknown` (e.g. `chr2:166245012:G:A(trans)`). With a Parquet input (or `wombat acmg --family-parquet`) they are looked up among every rare variant of the family, not only the table's rows: HIGH or MODERATE impact, SpliceAI at the PP3 cut-off, or ClinVar (likely) pathogenic. A de novo variant is phased only with a `denovo_origin` column (`paternal`/`maternal`) |
 | `acmg_criteria` | `--acmg-ruleset` provided | Computed criteria, semicolon-joined (e.g. `PM2_Supporting?;PP3_Moderate`) |
 | `acmg_points_auto` | `--acmg-ruleset` provided | Sum of scored criteria (partial by construction) |
 | `acmg_missing` | `--acmg-ruleset` provided | Input columns absent from this table (e.g. `REVEL`) |
