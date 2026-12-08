@@ -379,7 +379,10 @@ def filter_cmd(
                     ruleset = load_ruleset(acmg_ruleset)
                     if verbose:
                         click.echo(f"Annotating ACMG evidence ({ruleset.get('name', acmg_ruleset)})...", err=True)
-                    formatted_df = annotate_acmg(formatted_df, ruleset, dnm_config=filter_config_data.get("dnm"))
+                    formatted_df = annotate_acmg(
+                        formatted_df, ruleset, dnm_config=filter_config_data.get("dnm"),
+                        family_parquet=input_file, pedigree_df=pedigree_df,
+                    )
 
                 write_output(formatted_df, output, output_format, verbose)
                 _write_freq_summary(freq_annotator, output, output_format, verbose)
@@ -559,7 +562,11 @@ def filter_cmd(
                 click.echo(f"Annotating ACMG evidence ({ruleset.get('name', acmg_ruleset)})...", err=True)
             dnm_cfg = filter_config_data.get("dnm") if filter_config_data else None
             df = lazy_df.collect() if isinstance(lazy_df, pl.LazyFrame) else lazy_df
-            df = annotate_acmg(df, ruleset, dnm_config=dnm_cfg)
+            df = annotate_acmg(
+                df, ruleset, dnm_config=dnm_cfg,
+                family_parquet=input_file if is_parquet else None,
+                pedigree_df=pedigree_df,
+            )
             lazy_df = df.lazy()
 
         write_output(lazy_df, output, output_format, verbose)
@@ -785,7 +792,14 @@ def freq_cmd(
     "-p",
     "--pedigree",
     type=click.Path(exists=True, path_type=Path),
-    help="Pedigree file (needed for de novo labeling and partner phasing).",
+    help="Pedigree file, read with --family-parquet to phase the partners found there.",
+)
+@click.option(
+    "--family-parquet",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="The family's prepared Parquet: phase partners are then looked up among "
+    "every rare variant of the family, not only the table's rows.",
 )
 @click.option(
     "--ruleset",
@@ -805,6 +819,7 @@ def acmg_cmd(
     output_format: str,
     verbose: bool,
     pedigree: Optional[Path],
+    family_parquet: Optional[Path],
     ruleset: str,
     dnm_config: Optional[Path],
 ):
@@ -825,6 +840,7 @@ def acmg_cmd(
         wombat acmg output.tsv --ruleset acmg-svi-2024.1 -o reannotated
         wombat acmg output.parquet -p pedigree.tsv -o reannotated -v
         wombat acmg output.tsv --dnm-config config.yml -o reannotated
+        wombat acmg output.tsv --family-parquet family.parquet -p pedigree.tsv
     """
     try:
         if verbose:
@@ -864,7 +880,17 @@ def acmg_cmd(
         if dnm_config:
             dnm_cfg = load_filter_config(dnm_config).get("dnm")
 
-        df = annotate_acmg(df, loaded_ruleset, dnm_config=dnm_cfg)
+        pedigree_df = read_pedigree(pedigree) if pedigree else None
+        if family_parquet is not None and pedigree_df is None and verbose:
+            click.echo(
+                "  --family-parquet without --pedigree: partners found there have an unknown phase",
+                err=True,
+            )
+
+        df = annotate_acmg(
+            df, loaded_ruleset, dnm_config=dnm_cfg,
+            family_parquet=family_parquet, pedigree_df=pedigree_df,
+        )
 
         if output is None:
             input_stem = input_file.name
