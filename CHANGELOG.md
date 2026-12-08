@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **PP3 and BP4 never fire together.** A missense variant with REVEL in a PP3 interval and a
+  SpliceAI score of 0.1 or less got both PP3 (from REVEL) and BP4 (from SpliceAI), and their
+  points were netted (PP3_Strong + BP4_Supporting = 3). BP4 now needs the absence of a PP3,
+  and on a variant that changes the protein (missense, in-frame, stop-lost) it comes from the
+  missense predictor alone: no predicted splice effect is not evidence against such a variant.
+  Synonymous, intronic and non-coding variants keep the splice BP4. `acmg_splice` still shows
+  the raw splice value.
+- **No splice PP3/BP4 on loss-of-function consequences.** Frameshift, stop-gained and
+  start-lost variants got BP4 for a low SpliceAI score (and PP3 for a high one), as only
+  canonical splice sites were left out. They are assessed through PVS1.
+
 ## [1.9.0] - 2026-12-08
 
 ### Fixed

@@ -29,6 +29,12 @@ _INFRAME_CONSEQUENCES = {"inframe_insertion", "inframe_deletion", "stop_lost"}
 
 _INTRONIC_CONSEQUENCES = {"intron_variant"}
 
+# A change of the protein other than loss of function: for these, a low SpliceAI
+# score alone is not benign evidence.
+_PROTEIN_ALTERING_CONSEQUENCES = (
+    _MISSENSE_CONSEQUENCES | _INFRAME_CONSEQUENCES | {"protein_altering_variant"}
+)
+
 _NULL_CONSEQUENCES = {
     "frameshift_variant",
     "stop_gained",
@@ -224,7 +230,12 @@ def _pp3_bp4_missense(df: pl.DataFrame, ruleset: dict) -> pl.Series:
 
 
 def _splice_evidence(df: pl.DataFrame, ruleset: dict) -> pl.Series:
-    """Splice PP3/BP4 from SpliceAI. Not applied to canonical ±1/2 sites."""
+    """Splice PP3/BP4 from SpliceAI.
+
+    Not applied to loss-of-function consequences (canonical ±1/2 splice sites,
+    frameshift, stop gained, start lost): they are assessed through PVS1, with
+    which PP3 is not combined, and a low SpliceAI score says nothing against them.
+    """
     spl_cfg = ruleset.get("splice", {})
     spl_col = spl_cfg.get("column", "SpliceAI_maxDS")
     pp3_min = spl_cfg.get("pp3_min", 0.2)
@@ -249,7 +260,7 @@ def _splice_evidence(df: pl.DataFrame, ruleset: dict) -> pl.Series:
             continue
 
         if has_csq and consequence[i] is not None:
-            if _has_consequence(consequence[i], _SPLICE_CANONICAL):
+            if _has_consequence(consequence[i], _NULL_CONSEQUENCES):
                 result.append(None)
                 continue
 
@@ -913,8 +924,13 @@ def _find_partners(
 def _resolve_criteria(row: dict, points_map: dict) -> tuple[list[str], int]:
     """Combine individual acmg_* columns into criteria list and point sum.
 
-    PP3 fires at most once (stronger of missense and splice).
-    BP4 fires at most once (stronger of missense and splice).
+    PP3 and BP4 are one criterion pair and never fire together:
+    - PP3 fires once, at the stronger of missense and splice, when either
+      mechanism is predicted damaging.
+    - BP4 fires only without a PP3. On a variant that changes the protein
+      (missense, in-frame, stop-lost) it comes from the missense predictor alone:
+      the absence of a splice effect is not evidence against such a variant.
+      Elsewhere (synonymous, intronic, non-coding) it comes from SpliceAI.
     """
     criteria = []
     total = 0
@@ -950,6 +966,17 @@ def _resolve_criteria(row: dict, points_map: dict) -> tuple[list[str], int]:
         strength = best[0]
         criteria.append(f"PP3_{_capitalize_strength(strength)}")
         total += points_map.get(strength, 0)
+
+    consequence = row.get("VEP_Consequence")
+    protein_altering = consequence is not None and _has_consequence(
+        consequence, _PROTEIN_ALTERING_CONSEQUENCES
+    )
+    if pp3_entries:
+        bp4_entries = []
+    elif protein_altering:
+        bp4_entries = [
+            (strength, crit) for strength, crit in bp4_entries if crit is missense_criterion
+        ]
 
     if bp4_entries:
         best = max(bp4_entries, key=lambda x: points_map.get(x[0], 0))
@@ -1056,6 +1083,9 @@ def annotate_acmg(
     # Resolve criteria and points per row
     criteria_list = []
     points_list = []
+    consequence_col = (
+        df["VEP_Consequence"].cast(pl.Utf8) if "VEP_Consequence" in df.columns else None
+    )
 
     for i in range(df.height):
         row = {
@@ -1066,6 +1096,7 @@ def annotate_acmg(
             "acmg_pm4_bp3": df["acmg_pm4_bp3"][i],
             "acmg_pvs1": df["acmg_pvs1"][i],
             "acmg_denovo": df["acmg_denovo"][i],
+            "VEP_Consequence": consequence_col[i] if consequence_col is not None else None,
         }
         crit, pts = _resolve_criteria(row, points_map)
         criteria_list.append(";".join(crit) if crit else None)
