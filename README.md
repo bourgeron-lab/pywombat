@@ -792,7 +792,7 @@ The following columns are considered stable and can be relied upon by downstream
 | `mnv_proba` | MNV detection enabled | Phasing probability (0.0–1.0) |
 | `mnv_inframe` | MNV detection enabled | Whether combined indels maintain reading frame |
 | `mnv_variant` | MNV detection enabled | Reconstructed MNV notation for SNVs |
-| `acmg_ruleset` | `--acmg-ruleset` provided | Ruleset name and pywombat version (e.g. `acmg-svi-2024.1/pywombat-1.7.0`) |
+| `acmg_ruleset` | `--acmg-ruleset` provided | Ruleset name and pywombat version (e.g. `acmg-svi-2024.1/pywombat-1.9.0`) |
 | `acmg_freq` | `--acmg-ruleset` provided | Frequency status: `absent`, `absent_low_coverage`, `rare`, or `BA1` |
 | `acmg_pp3_bp4` | `--acmg-ruleset` provided | Missense predictor evidence with score (e.g. `PP3_Moderate:REVEL=0.81`) |
 | `acmg_splice` | `--acmg-ruleset` provided | Splice evidence (e.g. `PP3_Supporting:SpliceAI=0.34`) |
